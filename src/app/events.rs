@@ -88,6 +88,9 @@ impl App {
                 self.on_wechat_session_ready(&session_id, is_load);
             }
             AcpEvent::SessionsListed(mut list) => {
+                if !self.deleted_sessions.is_empty() {
+                    list.retain(|s| !self.deleted_sessions.contains(&s.session_id));
+                }
                 list.sort_by(|a, b| {
                     let ta = parse_timestamp_secs(&a.updated_at).unwrap_or(0);
                     let tb = parse_timestamp_secs(&b.updated_at).unwrap_or(0);

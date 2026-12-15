@@ -453,20 +453,18 @@ pub fn draw(frame: &mut Frame, area: Rect, data: &SidebarData<'_>) -> SidebarHit
                 ),
                 SessionLiveStatus::ActiveIdle { unread_done: false } => {
                     let t = format_compact_time_styled(&s.updated_at, data.tool_labels);
-                    let tag = if t.is_empty() {
-                        data.tool_labels.sidebar_status_tag("idle", None)
+                    // 绿色仅保留给 Done（刚完成未读）；普通已连接空闲会话使用默认灰色，避免与 Done 混淆
+                    let (sym, dot_style) = if is_cur {
+                        ("● ", theme::accent_bold().patch(row_bg))
+                    } else if is_hover {
+                        ("› ", theme::accent().patch(row_bg))
                     } else {
-                        t
-                    };
-                    let dot_style = if is_cur {
-                        theme::accent_bold().patch(row_bg)
-                    } else {
-                        theme::good().patch(row_bg)
+                        ("○ ", theme::faint().patch(row_bg))
                     };
                     (
-                        "● ",
+                        sym,
                         dot_style,
-                        tag,
+                        t,
                         if is_hover || is_cur {
                             theme::dim().patch(row_bg)
                         } else {

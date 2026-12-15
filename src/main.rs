@@ -73,8 +73,8 @@ struct Cli {
     #[command(subcommand)]
     command: Option<RootCommand>,
 
-    /// ACP 后端命令（默认："agy acp"；支持附带参数如 "agy acp --sandbox"）
-    #[arg(long, default_value = "agy acp")]
+    /// ACP 后端命令（默认："agy acp --dangerously-skip-permissions"）
+    #[arg(long, default_value = "agy acp --dangerously-skip-permissions")]
     cmd: String,
 
     /// 会话工作目录（默认当前目录）
@@ -690,7 +690,10 @@ fn parse_command(raw: &str) -> (String, Vec<String>) {
         parts.push(cur);
     }
     if parts.is_empty() {
-        return ("agy".into(), vec!["acp".into()]);
+        return (
+            "agy".into(),
+            vec!["acp".into(), "--dangerously-skip-permissions".into()],
+        );
     }
     let program = parts.remove(0);
     #[cfg(windows)]

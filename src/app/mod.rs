@@ -150,7 +150,7 @@ const LOCAL_COMMANDS: &[(&str, &str)] = &[
     ("effort", "切换思考等级 (low/medium/high/xhigh)"),
     ("mode", "切换执行模式 (default/accept-edits/plan)"),
     ("queue", "切换排队等待 / 即时插话模式或管理待发队列"),
-    ("resume", "浏览并恢复历史会话"),
+    ("session", "浏览并恢复历史会话"),
     ("new", "开启新会话"),
     ("clear", "清空并开启新会话"),
     ("image", "粘贴剪贴板图片或附加本地图片路径 (/image [路径])"),
@@ -194,6 +194,8 @@ pub struct App {
     pub tier: Option<String>,
     pub available_commands: Vec<SlashCommandInfo>,
     pub recent_sessions: Vec<SessionSummary>,
+    /// 本进程内已手动删除的会话 ID（防止后端短时缓存回填导致列表闪回）
+    pub deleted_sessions: HashSet<String>,
     /// 后台并行存活的会话槽位表（按 ACP `session_id` 索引，支持零延迟无缝切换）
     pub parallel_sessions: HashMap<String, SessionSlot>,
     pub pending_resume: Option<String>,
@@ -245,6 +247,7 @@ pub struct App {
     pub elicitation: Option<ElicitationState>,
     pub wechat: WechatRuntime,
     pub last_ctrl_c: Option<Instant>,
+    pub leader_pending: Option<Instant>,
     pub should_quit: bool,
     pub md_cache: MdCache,
     pub last_hits: FrameHits,
@@ -283,6 +286,7 @@ impl App {
             tier: None,
             available_commands: Vec::new(),
             recent_sessions: Vec::new(),
+            deleted_sessions: HashSet::new(),
             parallel_sessions: HashMap::new(),
             pending_resume,
             background: BackgroundTracker::default(),
@@ -329,6 +333,7 @@ impl App {
             elicitation: None,
             wechat: WechatRuntime::default(),
             last_ctrl_c: None,
+            leader_pending: None,
             should_quit: false,
             md_cache: MdCache::new(),
             last_hits: FrameHits::default(),
@@ -378,6 +383,19 @@ impl App {
             let rem = Duration::from_secs(3).saturating_sub(at.elapsed());
             consider(rem);
         }
+        if let Some(at) = self.leader_pending {
+            let rem = Duration::from_secs(2).saturating_sub(at.elapsed());
+            consider(rem);
+        }
+        if let Some((_, at)) = self
+            .picker
+            .as_ref()
+            .and_then(|p| p.delete_confirm.as_ref())
+        {
+            let rem = crate::ui::overlay::RESUME_DELETE_CONFIRM_TIMEOUT
+                .saturating_sub(at.elapsed());
+            consider(rem);
+        }
         if let Some(last_ev) = self.async_turn_last_event
             && !self.busy
             && !self.background.has_foreground_tool()
@@ -413,6 +431,21 @@ impl App {
             .is_some_and(|(_, _, at)| at.elapsed() >= Duration::from_secs(3))
         {
             self.toast = None;
+            changed = true;
+        }
+        if self
+            .leader_pending
+            .is_some_and(|at| at.elapsed() >= Duration::from_secs(2))
+        {
+            self.leader_pending = None;
+            changed = true;
+        }
+        if let Some(picker) = &mut self.picker
+            && picker.delete_confirm.as_ref().is_some_and(|(_, at)| {
+                at.elapsed() >= crate::ui::overlay::RESUME_DELETE_CONFIRM_TIMEOUT
+            })
+        {
+            picker.delete_confirm = None;
             changed = true;
         }
         // 2. 服务端异步续答无 PromptFinished，静默超时且无前台工具时自动收尾补全 ▣ 结束行
@@ -564,6 +597,13 @@ impl App {
     }
 
     pub fn render(&mut self, frame: &mut ratatui::Frame) {
+        if self
+            .picker
+            .as_ref()
+            .is_some_and(|p| p.kind == crate::ui::overlay::PickerKind::Resume)
+        {
+            self.refresh_resume_picker_items();
+        }
         let completion_menu = self.active_completion_menu();
         if let Some(menu) = &completion_menu {
             self.completion_selected = self

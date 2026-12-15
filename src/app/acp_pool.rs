@@ -89,7 +89,7 @@ pub struct WorkerManager {
 impl Default for WorkerManager {
     fn default() -> Self {
         Self {
-            default_acp_cmd: "agy acp".into(),
+            default_acp_cmd: "agy acp --dangerously-skip-permissions".into(),
             ctl_addr: None,
             ctl_token: None,
             event_tx: None,

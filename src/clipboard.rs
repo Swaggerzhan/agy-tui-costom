@@ -26,11 +26,22 @@ pub enum ClipboardContent {
 #[cfg_attr(target_os = "macos", allow(dead_code))]
 static CLIP_SEQ: AtomicU64 = AtomicU64::new(1);
 
-pub fn copy_text(text: &str) {
-    // 1. OSC 52（跨 SSH / Kitty / Pebrel 通用）
+fn format_osc52_sequence(text: &str, in_tmux: bool) -> String {
     let b64 = base64::engine::general_purpose::STANDARD.encode(text.as_bytes());
+    if in_tmux {
+        // tmux 下包裹 DCS 透传序列，绕过 set-clipboard off 直达外层终端（如 SSH 外的 iTerm2）
+        format!("\x1bPtmux;\x1b\x1b]52;c;{b64}\x07\x1b\\")
+    } else {
+        format!("\x1b]52;c;{b64}\x07")
+    }
+}
+
+pub fn copy_text(text: &str) {
+    // 1. OSC 52（跨 SSH / iTerm2 / Kitty 通用；tmux 环境下自动包裹 DCS 透传）
+    let in_tmux = std::env::var_os("TMUX").is_some_and(|v| !v.is_empty());
+    let seq = format_osc52_sequence(text, in_tmux);
     let mut stdout = std::io::stdout();
-    let _ = write!(stdout, "\x1b]52;c;{b64}\x07");
+    let _ = stdout.write_all(seq.as_bytes());
     let _ = stdout.flush();
 
     // 2. Windows 原生剪贴板（毫秒级 UTF-16 无乱码）
@@ -527,6 +538,18 @@ fn is_image_extension(path: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::bmp_to_png;
+
+    #[test]
+    fn formats_osc52_with_tmux_dcs_passthrough_when_in_tmux() {
+        assert_eq!(
+            super::format_osc52_sequence("hi", false),
+            "\x1b]52;c;aGk=\x07"
+        );
+        assert_eq!(
+            super::format_osc52_sequence("hi", true),
+            "\x1bPtmux;\x1b\x1b]52;c;aGk=\x07\x1b\\"
+        );
+    }
 
     #[test]
     fn converts_32bit_bmp_to_valid_png() {

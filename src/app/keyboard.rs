@@ -47,7 +47,40 @@ impl App {
         // 2. 模态选择器优先
         if self.picker.is_some() {
             self.windows_paste.reset();
+            self.leader_pending = None;
             self.handle_picker_key(key);
+            return;
+        }
+
+        // 2.5 Leader 前缀键（Ctrl+N）二次按键分发（对齐 OpenCode cli.json）
+        if let Some(at) = self.leader_pending.take() {
+            if at.elapsed() < Duration::from_secs(2) {
+                self.windows_paste.reset();
+                self.handle_leader_key(key);
+                return;
+            }
+        }
+        if is_ctrl_char(key.code, key.modifiers, 'n') {
+            self.windows_paste.reset();
+            self.leader_pending = Some(Instant::now());
+            self.toast("Ctrl+N … (q 退出 · m 模型 · l 清空/下个 · h/j/k 切会话)", false);
+            return;
+        }
+        if is_ctrl_char(key.code, key.modifiers, 'u') {
+            self.windows_paste.reset();
+            let step = (self.last_hits.visible_body_rows / 2).max(1);
+            self.scroll_up(step);
+            return;
+        }
+        if is_ctrl_char(key.code, key.modifiers, 'd') {
+            self.windows_paste.reset();
+            let step = (self.last_hits.visible_body_rows / 2).max(1);
+            self.scroll_down(step);
+            return;
+        }
+        if is_ctrl_char(key.code, key.modifiers, 'p') {
+            self.windows_paste.reset();
+            self.open_command_palette();
             return;
         }
 
@@ -132,16 +165,6 @@ impl App {
                 }
                 return;
             }
-            (KeyCode::Char('d'), KeyModifiers::CONTROL) => {
-                self.windows_paste.reset();
-                if self.editor.is_empty() {
-                    self.should_quit = true;
-                } else if let Some(atom) = self.editor.delete()
-                    && atom.kind == AtomKind::Image {
-                        self.prune_pending_images();
-                    }
-                return;
-            }
             (KeyCode::Char('b'), KeyModifiers::CONTROL) => {
                 self.windows_paste.reset();
                 self.show_sidebar = !self.show_sidebar;
@@ -192,14 +215,24 @@ impl App {
                 self.cycle_mode();
                 return;
             }
-            (KeyCode::PageUp, _) => {
+            (KeyCode::PageUp, _) | (KeyCode::PageDown, _) => {
+                // 对齐 OpenCode cli.json：禁用 PgUp/PgDn 整页翻页，改用 Ctrl+U/Ctrl+D 半页翻页
                 self.windows_paste.reset();
-                self.scroll_up(12);
                 return;
             }
-            (KeyCode::PageDown, _) => {
+            (KeyCode::Char('k' | 'K'), KeyModifiers::ALT) => {
                 self.windows_paste.reset();
-                self.scroll_down(12);
+                self.jump_to_prev_user_message();
+                return;
+            }
+            (KeyCode::Char('j' | 'J'), KeyModifiers::ALT) => {
+                self.windows_paste.reset();
+                self.jump_to_next_user_message();
+                return;
+            }
+            (KeyCode::Char('u' | 'U'), KeyModifiers::ALT) => {
+                self.windows_paste.reset();
+                self.jump_to_last_user_message();
                 return;
             }
             (KeyCode::Up, KeyModifiers::ALT) => {
@@ -212,12 +245,12 @@ impl App {
                 self.scroll_down(3);
                 return;
             }
-            (KeyCode::End, m) if self.editor.is_empty() || m.contains(KeyModifiers::CONTROL) => {
+            (KeyCode::End, _) => {
                 self.windows_paste.reset();
-                self.auto_follow = true;
+                self.jump_to_bottom();
                 return;
             }
-            (KeyCode::Home, m) if m.contains(KeyModifiers::CONTROL) => {
+            (KeyCode::Home, _) => {
                 self.windows_paste.reset();
                 self.auto_follow = false;
                 self.scroll = 0;
@@ -289,9 +322,17 @@ impl App {
                 }
                 KeyCode::Tab => {
                     if let Some(item) = menu.items.get(sel) {
-                        self.editor
-                            .replace_before_cursor(menu.replace_start, &item.insert_text);
-                        self.completion_selected = 0;
+                        if menu.kind == CompletionKind::Command
+                            && item.command_name.as_deref() == Some("session")
+                        {
+                            self.editor.clear();
+                            self.completion_selected = 0;
+                            self.submit_text("/session".into());
+                        } else {
+                            self.editor
+                                .replace_before_cursor(menu.replace_start, &item.insert_text);
+                            self.completion_selected = 0;
+                        }
                     }
                     return;
                 }
@@ -339,6 +380,13 @@ impl App {
             | (KeyCode::Char('j' | 'J'), KeyModifiers::CONTROL) => {
                 self.editor.insert_char('\n');
             }
+            (KeyCode::Tab, KeyModifiers::NONE)
+                if self.editor.text().trim().eq_ignore_ascii_case("/session") =>
+            {
+                self.editor.clear();
+                self.completion_selected = 0;
+                self.submit_text("/session".into());
+            }
             (KeyCode::Enter, KeyModifiers::NONE) => {
                 self.windows_paste.reset();
                 let (_raw, expanded) = self.editor.take_and_record();
@@ -358,16 +406,22 @@ impl App {
                         self.prune_pending_images();
                     }
             }
+            (KeyCode::Char('b' | 'B'), KeyModifiers::ALT) => self.editor.move_word_left(),
+            (KeyCode::Char('f' | 'F'), KeyModifiers::ALT) => self.editor.move_word_right(),
+            (KeyCode::Left, m)
+                if m.contains(KeyModifiers::ALT) || m.contains(KeyModifiers::CONTROL) =>
+            {
+                self.editor.move_word_left();
+            }
+            (KeyCode::Right, m)
+                if m.contains(KeyModifiers::ALT) || m.contains(KeyModifiers::CONTROL) =>
+            {
+                self.editor.move_word_right();
+            }
             (KeyCode::Left, _) => self.editor.move_left(),
             (KeyCode::Right, _) => self.editor.move_right(),
-            (KeyCode::Home, _) => self.editor.move_home(),
-            (KeyCode::End, _) => self.editor.move_end(),
             (KeyCode::Char('w'), KeyModifiers::CONTROL) => {
                 self.editor.delete_word_back();
-                self.prune_pending_images();
-            }
-            (KeyCode::Char('u'), KeyModifiers::CONTROL) => {
-                self.editor.delete_to_start();
                 self.prune_pending_images();
             }
             (KeyCode::Char('k'), KeyModifiers::CONTROL) => {
@@ -504,6 +558,162 @@ impl App {
         );
     }
 
+    /// 处理 Leader 前缀（`Ctrl+N`）后的第二键，对齐 OpenCode `cli.json`。
+    fn handle_leader_key(&mut self, key: KeyEvent) {
+        if key.code == KeyCode::Esc || is_ctrl_char(key.code, key.modifiers, 'n') {
+            self.toast = None;
+            return;
+        }
+        if key.modifiers.contains(KeyModifiers::CONTROL) || key.modifiers.contains(KeyModifiers::ALT) {
+            return;
+        }
+        match key.code {
+            KeyCode::Char('q' | 'Q') => {
+                self.should_quit = true;
+            }
+            KeyCode::Char('m' | 'M') => {
+                self.open_config_picker("model", "选择模型", PickerKind::Model);
+            }
+            KeyCode::Char('j' | 'J') => {
+                if !self.switch_to_worker_by_hotkey(1) {
+                    self.toast("当前没有可切换的子 Worker", false);
+                }
+            }
+            KeyCode::Char('k' | 'K') => {
+                self.switch_to_parent_session();
+            }
+            KeyCode::Char('h' | 'H') => {
+                self.cycle_worker_session(-1);
+            }
+            KeyCode::Char('l' | 'L') => {
+                if !self.editor.is_empty() || !self.pending_images.is_empty() {
+                    self.editor.clear();
+                    self.pending_images.clear();
+                    self.toast("已清空输入框", false);
+                } else {
+                    self.cycle_worker_session(1);
+                }
+            }
+            _ => {
+                self.toast = None;
+            }
+        }
+    }
+
+    /// 从当前 Worker 切回父会话（`<leader>k`）。
+    fn switch_to_parent_session(&mut self) {
+        let Some(parent_id) = self
+            .active_worker
+            .as_ref()
+            .map(|w| w.parent_session_id.clone())
+            .filter(|id| !id.is_empty())
+        else {
+            self.toast("当前已在主会话", false);
+            return;
+        };
+        if self.parallel_sessions.contains_key(&parent_id) {
+            self.switch_or_load_session(parent_id);
+        } else if let Some(main_key) = self
+            .parallel_sessions
+            .keys()
+            .find(|k| crate::worker::parse_worker_slot_key(k).is_none())
+            .cloned()
+        {
+            self.switch_or_load_session(main_key);
+        } else {
+            self.toast("未找到父会话", true);
+        }
+    }
+
+    /// 在 Worker 列表中前后循环切换（`<leader>h` / `<leader>l`）。
+    fn cycle_worker_session(&mut self, delta: isize) {
+        let workers = self.build_sidebar_workers();
+        if workers.is_empty() {
+            self.toast("当前没有可切换的 Worker", false);
+            return;
+        }
+        let cur_key = self.active_slot_key();
+        let next_idx = match cur_key
+            .as_deref()
+            .and_then(|k| workers.iter().position(|w| w.slot_key == k))
+        {
+            Some(pos) => {
+                let len = workers.len() as isize;
+                ((pos as isize + delta).rem_euclid(len)) as usize
+            }
+            None => {
+                if delta >= 0 {
+                    0
+                } else {
+                    workers.len() - 1
+                }
+            }
+        };
+        self.switch_or_load_session(workers[next_idx].slot_key.clone());
+    }
+
+    /// 按时间顺序列出当前帧中全部用户消息对应的正文起始行号（升序去重）。
+    fn collect_user_message_rows(&self) -> Vec<usize> {
+        let mut rows: Vec<usize> = self
+            .transcript
+            .user_prompts(usize::MAX)
+            .into_iter()
+            .filter_map(|(eid, _)| self.last_hits.entry_starts.get(&eid).copied())
+            .collect();
+        rows.sort_unstable();
+        rows.dedup();
+        rows
+    }
+
+    /// 跳到上一条用户消息（`Alt+K`）。
+    fn jump_to_prev_user_message(&mut self) {
+        let rows = self.collect_user_message_rows();
+        if rows.is_empty() {
+            return;
+        }
+        let max_scroll = self
+            .last_hits
+            .total_body_rows
+            .saturating_sub(self.last_hits.visible_body_rows);
+        let cur = if self.auto_follow { max_scroll } else { self.scroll };
+        let target = rows
+            .iter()
+            .rev()
+            .copied()
+            .find(|&r| r < cur)
+            .unwrap_or(rows[0]);
+        self.auto_follow = false;
+        self.scroll = target;
+    }
+
+    /// 跳到下一条用户消息（`Alt+J`）；已过最后一条时回到底部。
+    fn jump_to_next_user_message(&mut self) {
+        let rows = self.collect_user_message_rows();
+        if rows.is_empty() {
+            return;
+        }
+        let max_scroll = self
+            .last_hits
+            .total_body_rows
+            .saturating_sub(self.last_hits.visible_body_rows);
+        let cur = if self.auto_follow { max_scroll } else { self.scroll };
+        if let Some(target) = rows.iter().copied().find(|&r| r > cur) {
+            self.auto_follow = false;
+            self.scroll = target;
+        } else {
+            self.jump_to_bottom();
+        }
+    }
+
+    /// 跳到最后一条用户消息（`Alt+U`）。
+    fn jump_to_last_user_message(&mut self) {
+        let rows = self.collect_user_message_rows();
+        if let Some(&last) = rows.last() {
+            self.auto_follow = false;
+            self.scroll = last;
+        }
+    }
+
 }
 
 fn is_ctrl_char(code: KeyCode, modifiers: KeyModifiers, target: char) -> bool {
@@ -587,5 +797,95 @@ mod tests {
             KeyModifiers::SHIFT,
         ));
         assert_eq!(app.editor.text(), "第一行\n\n");
+    }
+
+    #[test]
+    fn opencode_scroll_leader_word_and_message_jump_shortcuts_work() {
+        let mut app = App::new(None, "/repo".into(), None, true, true);
+        app.last_hits.total_body_rows = 200;
+        app.last_hits.visible_body_rows = 40;
+        app.scroll = 100;
+        app.auto_follow = false;
+
+        // 1. Ctrl+U / Ctrl+D 半页翻页，且不删除输入或退出
+        app.editor.set_text("hello world foo");
+        app.handle_key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL));
+        assert_eq!(app.scroll, 80);
+        assert_eq!(app.editor.text(), "hello world foo");
+        app.handle_key(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::CONTROL));
+        assert_eq!(app.scroll, 100);
+        assert!(!app.should_quit);
+
+        // 2. PgUp / PgDn 已禁用
+        app.handle_key(KeyEvent::new(KeyCode::PageUp, KeyModifiers::NONE));
+        assert_eq!(app.scroll, 100);
+        app.handle_key(KeyEvent::new(KeyCode::PageDown, KeyModifiers::NONE));
+        assert_eq!(app.scroll, 100);
+
+        // 3. Home / End 滚到顶部 / 底部
+        app.handle_key(KeyEvent::new(KeyCode::Home, KeyModifiers::NONE));
+        assert_eq!(app.scroll, 0);
+        assert!(!app.auto_follow);
+        app.handle_key(KeyEvent::new(KeyCode::End, KeyModifiers::NONE));
+        assert_eq!(app.scroll, 160);
+        assert!(app.auto_follow);
+
+        // 4. 按词左右移动（Alt+B / Ctrl+Left / Alt+F / Alt+Right）
+        app.handle_key(KeyEvent::new(KeyCode::Char('b'), KeyModifiers::ALT));
+        assert_eq!(app.editor.text_before_cursor(), "hello world ");
+        app.handle_key(KeyEvent::new(KeyCode::Left, KeyModifiers::CONTROL));
+        assert_eq!(app.editor.text_before_cursor(), "hello ");
+        app.handle_key(KeyEvent::new(KeyCode::Char('f'), KeyModifiers::ALT));
+        assert_eq!(app.editor.text_before_cursor(), "hello world");
+        app.handle_key(KeyEvent::new(KeyCode::Right, KeyModifiers::ALT));
+        assert_eq!(app.editor.text_before_cursor(), "hello world foo");
+
+        // 5. Alt+K / Alt+J / Alt+U 按用户消息跳转
+        app.transcript.entries.clear();
+        app.transcript.push_user("q1".into(), Vec::new());
+        let id1 = app.transcript.entries.last().unwrap().id;
+        app.transcript.push_user("q2".into(), Vec::new());
+        let id2 = app.transcript.entries.last().unwrap().id;
+        app.transcript.push_user("q3".into(), Vec::new());
+        let id3 = app.transcript.entries.last().unwrap().id;
+        app.last_hits.entry_starts.insert(id1, 10);
+        app.last_hits.entry_starts.insert(id2, 50);
+        app.last_hits.entry_starts.insert(id3, 120);
+
+        app.handle_key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::ALT));
+        assert_eq!(app.scroll, 120);
+        app.handle_key(KeyEvent::new(KeyCode::Char('k'), KeyModifiers::ALT));
+        assert_eq!(app.scroll, 50);
+        app.handle_key(KeyEvent::new(KeyCode::Char('k'), KeyModifiers::ALT));
+        assert_eq!(app.scroll, 10);
+        app.handle_key(KeyEvent::new(KeyCode::Char('j'), KeyModifiers::ALT));
+        assert_eq!(app.scroll, 50);
+
+        // 6. Ctrl+P 打开命令面板，Esc 关闭
+        app.handle_key(KeyEvent::new(KeyCode::Char('p'), KeyModifiers::CONTROL));
+        assert!(app.picker.as_ref().is_some_and(|p| p.kind == PickerKind::Commands));
+        app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert!(app.picker.is_none());
+
+        // 7. Leader Ctrl+N -> l 清空输入框，Ctrl+N -> q 退出
+        app.handle_key(KeyEvent::new(KeyCode::Char('n'), KeyModifiers::CONTROL));
+        app.handle_key(KeyEvent::new(KeyCode::Char('l'), KeyModifiers::NONE));
+        assert!(app.editor.is_empty());
+
+        // 8. 输入 /ses 命中 /session 补全时按 Tab 直接打开会话列表，其他命令仍仅补全
+        app.editor.set_text("/mod");
+        app.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
+        assert!(app.picker.is_none());
+        assert_eq!(app.editor.text().trim(), "/model");
+
+        app.editor.set_text("/ses");
+        app.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
+        assert!(app.picker.as_ref().is_some_and(|p| p.kind == PickerKind::Resume));
+        assert!(app.editor.is_empty());
+        app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+
+        app.handle_key(KeyEvent::new(KeyCode::Char('n'), KeyModifiers::CONTROL));
+        app.handle_key(KeyEvent::new(KeyCode::Char('q'), KeyModifiers::NONE));
+        assert!(app.should_quit);
     }
 }

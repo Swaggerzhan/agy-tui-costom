@@ -270,10 +270,21 @@ fn chat_input_box_grows_dynamically_and_caps_at_max_rows() {
 }
 
 #[test]
-fn resume_picker_shows_current_dir_scope_timestamps_and_switches_to_all() {
+fn session_picker_only_shows_current_dir_and_displays_live_running_info() {
     theme::init(ThemePreset::MiyuLavender, true);
     let mut app = App::new(None, r"D:\Code\agy-tui".into(), None, true, true);
-    app.editor.set_text("/resume");
+    app.busy = true;
+    app.transcript.upsert_tool(
+        "call_run_1".into(),
+        Some("run_command".into()),
+        Some("cargo test --quiet".into()),
+        Some("execute".into()),
+        Some("in_progress".into()),
+        None,
+        None,
+        Vec::new(),
+    );
+    app.editor.set_text("/session");
     app.handle_key(crossterm::event::KeyEvent::new(
         crossterm::event::KeyCode::Enter,
         crossterm::event::KeyModifiers::NONE,
@@ -282,20 +293,37 @@ fn resume_picker_shows_current_dir_scope_timestamps_and_switches_to_all() {
     let mut terminal = Terminal::new(backend).unwrap();
     terminal.draw(|f| app.render(f)).unwrap();
     let cur_view = buffer_to_text(terminal.backend().buffer(), 120, 36);
-    assert!(cur_view.contains("当前目录"), "missing current dir tab:\n{cur_view}");
-    assert!(cur_view.contains("全部会话"), "missing all sessions tab:\n{cur_view}");
-    assert!(cur_view.contains("[当前目录]"), "missing current dir badge:\n{cur_view}");
+    assert!(!cur_view.contains("全部会话"), "should not show scope tabs:\n{cur_view}");
+    assert!(!cur_view.contains("[当前目录]"), "should not show dir filter badge:\n{cur_view}");
+    assert!(
+        !app.picker
+            .as_ref()
+            .unwrap()
+            .items
+            .iter()
+            .any(|i| i.label.contains("Android SystemUI")),
+        "picker must exclude other-dir sessions"
+    );
+    assert!(cur_view.contains("[运行中]"), "should show running badge:\n{cur_view}");
+    assert!(
+        cur_view.contains("▶ cargo test --quiet"),
+        "should display live running activity:\n{cur_view}"
+    );
 
-    // Tab 切换到全部会话，应能看到其他目录的会话
+    // Tab 不再切换范围，其他目录会话仍保持不可见
     app.handle_key(crossterm::event::KeyEvent::new(
         crossterm::event::KeyCode::Tab,
         crossterm::event::KeyModifiers::NONE,
     ));
     terminal.draw(|f| app.render(f)).unwrap();
-    let all_view = buffer_to_text(terminal.backend().buffer(), 120, 36);
     assert!(
-        all_view.contains("Android SystemUI"),
-        "switching to All scope should show other-dir session:\n{all_view}"
+        !app.picker
+            .as_ref()
+            .unwrap()
+            .items
+            .iter()
+            .any(|i| i.label.contains("Android SystemUI")),
+        "Tab must not reveal other-dir sessions"
     );
 }
 
@@ -721,4 +749,103 @@ fn completion_menu_supports_slash_commands_hash_skills_and_at_files() {
     assert_eq!(app.editor.text(), "请使用 #demo-skill ");
 
     let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn session_picker_double_ctrl_d_confirms_and_deletes_session() {
+    use crate::acp::{AcpEvent, SessionSummary};
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+    theme::init(ThemePreset::MiyuLavender, true);
+    let mut app = App::new(None, "/workspace/demo".into(), None, true, false);
+    app.connecting = false;
+    app.transcript.session_id = Some("sess-cur".into());
+    app.recent_sessions = vec![
+        SessionSummary {
+            session_id: "sess-cur".into(),
+            cwd: "/workspace/demo".into(),
+            title: "Current Session".into(),
+            updated_at: "2026-12-15T10:00:00Z".into(),
+        },
+        SessionSummary {
+            session_id: "sess-old".into(),
+            cwd: "/workspace/demo".into(),
+            title: "Old Session".into(),
+            updated_at: "2026-12-15T09:00:00Z".into(),
+        },
+    ];
+
+    app.submit_text("/session".into());
+    assert!(app.picker.as_ref().is_some_and(|p| p.kind == crate::ui::overlay::PickerKind::Resume));
+
+    // Move to "sess-old"
+    app.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+    assert_eq!(
+        app.picker
+            .as_ref()
+            .and_then(|p| p.selected_item())
+            .map(|i| i.id.as_str()),
+        Some("sess-old")
+    );
+
+    // 1st Ctrl+D arms confirmation without deleting
+    app.handle_key(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::CONTROL));
+    assert_eq!(app.recent_sessions.len(), 2);
+    assert_eq!(
+        app.picker
+            .as_ref()
+            .and_then(|p| p.delete_confirm.as_ref())
+            .map(|(id, _)| id.as_str()),
+        Some("sess-old")
+    );
+
+    let backend = TestBackend::new(110, 34);
+    let mut terminal = Terminal::new(backend).unwrap();
+    terminal.draw(|f| app.render(f)).unwrap();
+    let armed_screen = buffer_to_text(terminal.backend().buffer(), 110, 34);
+    assert!(
+        armed_screen.contains("再按 Ctrl+D 确认删除"),
+        "expected delete confirmation prompt on highlighted session:\n{armed_screen}"
+    );
+
+    // Esc cancels confirmation without dismissing /session
+    app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+    assert!(app.picker.is_some());
+    assert!(app.picker.as_ref().unwrap().delete_confirm.is_none());
+
+    // Arm and confirm with 2nd Ctrl+D -> deletes sess-old
+    app.handle_key(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::CONTROL));
+    app.handle_key(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::CONTROL));
+    assert!(!app.recent_sessions.iter().any(|s| s.session_id == "sess-old"));
+    assert!(app.deleted_sessions.contains("sess-old"));
+    assert!(
+        app.picker
+            .as_ref()
+            .is_some_and(|p| !p.items.iter().any(|i| i.id == "sess-old"))
+    );
+
+    // Stale SessionsListed from backend must not resurrect deleted session
+    app.handle_acp_event(AcpEvent::SessionsListed(vec![
+        SessionSummary {
+            session_id: "sess-cur".into(),
+            cwd: "/workspace/demo".into(),
+            title: "Current Session".into(),
+            updated_at: "2026-12-15T10:00:00Z".into(),
+        },
+        SessionSummary {
+            session_id: "sess-old".into(),
+            cwd: "/workspace/demo".into(),
+            title: "Old Session".into(),
+            updated_at: "2026-12-15T09:00:00Z".into(),
+        },
+    ]));
+    assert!(!app.recent_sessions.iter().any(|s| s.session_id == "sess-old"));
+
+    // Deleting the foreground session clears it and transitions to connecting new session
+    app.handle_key(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::CONTROL));
+    app.handle_key(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::CONTROL));
+    assert!(app.transcript.session_id.is_none());
+    assert!(app.connecting);
+    assert!(app.deleted_sessions.contains("sess-cur"));
+    assert!(!app.parallel_sessions.contains_key("sess-cur"));
 }

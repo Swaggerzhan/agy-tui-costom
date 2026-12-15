@@ -378,6 +378,7 @@ impl InputEditor {
         self.prune_atoms();
     }
 
+    #[allow(dead_code)]
     pub fn delete_to_start(&mut self) {
         let mut start = self.text[..self.cursor]
             .rfind('\n')
@@ -433,12 +434,82 @@ impl InputEditor {
         self.cursor = target;
     }
 
+    /// 按词向左移动（跳过前导空白再越过前一个词，不落入原子块内部）。
+    pub fn move_word_left(&mut self) {
+        if self.cursor == 0 {
+            return;
+        }
+        let mut p = self.cursor;
+        for span in self.atom_spans() {
+            if p > span.start && p <= span.end {
+                self.cursor = span.start;
+                return;
+            }
+        }
+        while p > 0 {
+            let prev = self.prev_grapheme(p);
+            if !self.text[prev..p].trim().is_empty() {
+                break;
+            }
+            p = prev;
+        }
+        while p > 0 {
+            let prev = self.prev_grapheme(p);
+            if self.text[prev..p].trim().is_empty() {
+                break;
+            }
+            p = prev;
+        }
+        for span in self.atom_spans() {
+            if p > span.start && p < span.end {
+                p = span.start;
+            }
+        }
+        self.cursor = p;
+    }
+
+    /// 按词向右移动（跳过前导空白再越过当前词，不落入原子块内部）。
+    pub fn move_word_right(&mut self) {
+        if self.cursor >= self.text.len() {
+            return;
+        }
+        let mut p = self.cursor;
+        for span in self.atom_spans() {
+            if p >= span.start && p < span.end {
+                self.cursor = span.end;
+                return;
+            }
+        }
+        while p < self.text.len() {
+            let next = self.next_grapheme(p);
+            if !self.text[p..next].trim().is_empty() {
+                break;
+            }
+            p = next;
+        }
+        while p < self.text.len() {
+            let next = self.next_grapheme(p);
+            if self.text[p..next].trim().is_empty() {
+                break;
+            }
+            p = next;
+        }
+        for span in self.atom_spans() {
+            if p > span.start && p < span.end {
+                p = span.end;
+            }
+        }
+        self.cursor = p;
+    }
+
+    #[allow(dead_code)]
     pub fn move_home(&mut self) {
         self.cursor = self.text[..self.cursor]
             .rfind('\n')
             .map_or(0, |i| i + 1);
     }
 
+    #[allow(dead_code)]
     pub fn move_end(&mut self) {
         self.cursor = self.text[self.cursor..]
             .find('\n')

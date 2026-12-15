@@ -1,5 +1,7 @@
 //! 模态选择器（模型/思考等级/模式/历史会话/主题/状态/队列/帮助）状态与渲染模块。
 
+use std::time::{Duration, Instant};
+
 use ratatui::Frame;
 use ratatui::layout::Rect;
 use ratatui::style::{Modifier, Style};
@@ -58,6 +60,7 @@ pub enum PickerKind {
     TodosDisplay,
     Wechat,
     Resume,
+    Commands,
     UserMessages,
     Theme,
     Status,
@@ -70,6 +73,8 @@ pub enum ResumeScope {
     All,
 }
 
+pub const RESUME_DELETE_CONFIRM_TIMEOUT: Duration = Duration::from_secs(3);
+
 #[derive(Debug, Clone)]
 pub struct PickerState {
     pub kind: PickerKind,
@@ -79,6 +84,7 @@ pub struct PickerState {
     pub selected: usize,
     pub scope: ResumeScope,
     pub current_cwd: String,
+    pub delete_confirm: Option<(String, Instant)>,
 }
 
 impl PickerState {
@@ -96,6 +102,7 @@ impl PickerState {
             selected,
             scope: ResumeScope::All,
             current_cwd: String::new(),
+            delete_confirm: None,
         }
     }
 
@@ -120,6 +127,7 @@ impl PickerState {
             .collect()
     }
 
+    #[allow(dead_code)]
     pub fn current_dir_count(&self) -> usize {
         self.items.iter().filter(|i| i.same_cwd).count()
     }
@@ -140,6 +148,7 @@ impl PickerState {
         if len == 0 {
             return;
         }
+        self.delete_confirm = None;
         self.selected = if self.selected == 0 {
             len - 1
         } else {
@@ -152,6 +161,7 @@ impl PickerState {
         if len == 0 {
             return;
         }
+        self.delete_confirm = None;
         self.selected = (self.selected + 1) % len;
     }
 
@@ -160,6 +170,7 @@ impl PickerState {
         if len == 0 {
             return;
         }
+        self.delete_confirm = None;
         self.selected = self.selected.saturating_sub(step);
     }
 
@@ -168,6 +179,7 @@ impl PickerState {
         if len == 0 {
             return;
         }
+        self.delete_confirm = None;
         self.selected = (self.selected + step).min(len - 1);
     }
 
@@ -184,9 +196,10 @@ pub fn draw_picker(
     area: Rect,
     picker: &PickerState,
     hover: &HoverTarget,
+    tick: usize,
 ) -> PickerHits {
     if picker.kind == PickerKind::Resume {
-        return draw_resume_picker(frame, area, picker, hover);
+        return draw_resume_picker(frame, area, picker, hover, tick);
     }
 
     let max_w = area.width.max(1);
@@ -423,21 +436,22 @@ pub fn draw_picker(
     hits
 }
 
-/// 专属 `/resume` 会话恢复面板：双行结构化卡片、当前目录/全部范围 Tab 切换、最近时间右对齐、路径尾部保留。
+/// 专属 `/session` 会话面板：仅展示当前目录会话、显示实时运行中旋转动画与正在执行的活动。
 fn draw_resume_picker(
     frame: &mut Frame,
     area: Rect,
     picker: &PickerState,
     hover: &HoverTarget,
+    tick: usize,
 ) -> PickerHits {
     let max_w = area.width.max(1);
     let w = area.width.saturating_sub(4).clamp(46.min(max_w), 96.min(max_w));
     let filtered = picker.filtered();
     let card_rows = filtered.len().clamp(3, 8) as u16 * 2;
     let max_h = area.height.max(1);
-    let h = (card_rows + 6)
+    let h = (card_rows + 5)
         .min(area.height.saturating_sub(4).max(1))
-        .max(12.min(max_h))
+        .max(11.min(max_h))
         .min(max_h);
     let x = area.x + (area.width.saturating_sub(w)) / 2;
     let y = area.y + (area.height.saturating_sub(h)) / 2;
@@ -450,11 +464,9 @@ fn draw_resume_picker(
     let p = theme::palette();
     frame.render_widget(Clear, popup);
 
-    let cur_dir_count = picker.current_dir_count();
-    let total_count = picker.items.len();
     let sel = picker.selected.min(filtered.len().saturating_sub(1));
 
-    let title_line = Line::from(vec![Span::styled(" 恢复历史会话 ", theme::accent_bold())]);
+    let title_line = Line::from(vec![Span::styled(" 会话列表 ", theme::accent_bold())]);
     let pos_label = if filtered.is_empty() {
         " 0 条 ".to_string()
     } else {
@@ -465,11 +477,9 @@ fn draw_resume_picker(
         popup,
         bottom_y,
         &[
-            ("↑↓/点击 恢复 · ", None),
-            ("Tab 切换范围", Some(OverlayFooterAction::ToggleResumeScope)),
-            (" · ", None),
-            ("Enter 确认", Some(OverlayFooterAction::Confirm)),
-            (" · ", None),
+            ("↑↓/点击 选择 · ", None),
+            ("Enter 切换", Some(OverlayFooterAction::Confirm)),
+            (" · Ctrl+D×2 删除 · ", None),
             ("Esc/点外部 关闭", Some(OverlayFooterAction::Close)),
         ],
         hover,
@@ -487,69 +497,15 @@ fn draw_resume_picker(
     let inner = block.inner(popup);
     frame.render_widget(block, popup);
 
-    if inner.height < 5 || inner.width < 20 {
+    if inner.height < 4 || inner.width < 20 {
         return hits;
     }
 
-    // 1. 顶部范围标签栏：当前目录 vs 全部会话（支持鼠标单击切换范围）
-    let tab_cur = format!(" 当前目录 ({cur_dir_count}) ");
-    let tab_all = format!(" 全部会话 ({total_count}) ");
-    let cur_w = u16::try_from(tab_cur.width()).unwrap_or(0);
-    let all_w = u16::try_from(tab_all.width()).unwrap_or(0);
-    let cur_x = inner.x.saturating_add(1);
-    let all_x = cur_x.saturating_add(cur_w).saturating_add(1);
-    if cur_x < inner.right() && cur_w > 0 {
-        hits.resume_tabs.push((
-            Rect::new(cur_x, inner.y, cur_w.min(inner.right().saturating_sub(cur_x)), 1),
-            ResumeScope::CurrentDir,
-        ));
-    }
-    if all_x < inner.right() && all_w > 0 {
-        hits.resume_tabs.push((
-            Rect::new(all_x, inner.y, all_w.min(inner.right().saturating_sub(all_x)), 1),
-            ResumeScope::All,
-        ));
-    }
-    // 顶部范围标签使用次级强调态，把最高权重的视觉主焦点专属留给下方会话卡片
-    let active_tab_style = if p.surface == ratatui::style::Color::Reset {
-        theme::accent_bold().add_modifier(Modifier::UNDERLINED)
-    } else {
-        theme::accent_bold()
-            .bg(p.surface)
-            .add_modifier(Modifier::UNDERLINED)
-    };
-    let (cur_style, all_style) = match picker.scope {
-        ResumeScope::CurrentDir => (active_tab_style, theme::dim()),
-        ResumeScope::All => (theme::dim(), active_tab_style),
-    };
-    let cwd_room = inner
-        .width
-        .saturating_sub((tab_cur.width() + tab_all.width() + 6) as u16);
-    let cwd_preview = if !picker.current_cwd.is_empty() && cwd_room >= 10 {
-        format!(
-            "  {}",
-            shorten_path_left(&picker.current_cwd, cwd_room.saturating_sub(2))
-        )
-    } else {
-        String::new()
-    };
-    let tab_line = Line::from(vec![
-        Span::raw(" "),
-        Span::styled(tab_cur, cur_style),
-        Span::raw(" "),
-        Span::styled(tab_all, all_style),
-        Span::styled(cwd_preview, theme::faint()),
-    ]);
-    frame.render_widget(
-        Paragraph::new(tab_line),
-        Rect::new(inner.x, inner.y, inner.width, 1),
-    );
-
-    // 2. 搜索栏
+    // 1. 搜索栏
     let search_line = if picker.query.is_empty() {
         Line::from(vec![
             Span::styled(" ❯ ", theme::accent()),
-            Span::styled("输入关键字筛选（标题 / 目录 / ID）…", theme::faint()),
+            Span::styled("输入关键字筛选（标题 / ID / 运行状态）…", theme::faint()),
         ])
     } else {
         Line::from(vec![
@@ -559,7 +515,7 @@ fn draw_resume_picker(
     };
     frame.render_widget(
         Paragraph::new(search_line),
-        Rect::new(inner.x, inner.y + 1, inner.width, 1),
+        Rect::new(inner.x, inner.y, inner.width, 1),
     );
     let q_w = u16::try_from(picker.query.width()).unwrap_or(0);
     let cx = inner
@@ -567,23 +523,23 @@ fn draw_resume_picker(
         .saturating_add(3)
         .saturating_add(q_w)
         .min(inner.right().saturating_sub(1));
-    frame.set_cursor_position((cx, inner.y + 1));
+    frame.set_cursor_position((cx, inner.y));
 
-    // 3. 分隔线
+    // 2. 分隔线
     frame.render_widget(
         Paragraph::new(Line::styled(
             "─".repeat(usize::from(inner.width)),
             theme::faint(),
         )),
-        Rect::new(inner.x, inner.y + 2, inner.width, 1),
+        Rect::new(inner.x, inner.y + 1, inner.width, 1),
     );
 
-    // 4. 双行结构化会话卡片列表
+    // 3. 双行结构化会话卡片列表
     let list_area = Rect::new(
         inner.x,
-        inner.y + 3,
+        inner.y + 2,
         inner.width,
-        inner.height.saturating_sub(3),
+        inner.height.saturating_sub(2),
     );
     let visible_cards = usize::from(list_area.height) / 2;
     if visible_cards == 0 {
@@ -592,16 +548,14 @@ fn draw_resume_picker(
 
     let mut lines: Vec<Line<'static>> = Vec::new();
     if filtered.is_empty() {
-        let empty_msg = if picker.scope == ResumeScope::CurrentDir && total_count > 0 {
-            format!("  当前目录暂无历史会话 · 按 Tab 查看全部 {total_count} 条会话")
-        } else if !picker.query.is_empty() {
-            "  无匹配的会话（可清空关键字或按 Tab 切换范围）".to_string()
+        let empty_msg = if !picker.query.is_empty() {
+            "  无匹配的会话"
         } else {
-            "  暂无可恢复的历史会话".to_string()
+            "  暂无历史会话"
         };
         lines.push(Line::default());
         lines.push(Line::styled(
-            linebreak::clip(&empty_msg, list_area.width),
+            linebreak::clip(empty_msg, list_area.width),
             theme::dim(),
         ));
         frame.render_widget(Paragraph::new(lines), list_area);
@@ -615,6 +569,12 @@ fn draw_resume_picker(
     };
     let max_w = usize::from(list_area.width);
 
+    let delete_confirm_id = picker
+        .delete_confirm
+        .as_ref()
+        .filter(|(_, at)| at.elapsed() < RESUME_DELETE_CONFIRM_TIMEOUT)
+        .map(|(id, _)| id.as_str());
+
     for (card_offset, (i, (_, item))) in filtered
         .iter()
         .enumerate()
@@ -627,6 +587,7 @@ fn draw_resume_picker(
             i,
         ));
         let is_sel = i == sel;
+        let is_delete_armed = is_sel && delete_confirm_id == Some(item.id.as_str());
         let row_bg = if is_sel {
             Some(p.row_focus_bg)
         } else {
@@ -637,21 +598,43 @@ fn draw_resume_picker(
             None => st,
         };
 
+        let is_waiting = item.meta.starts_with("[待输入]");
+        let is_running = item.meta.starts_with("[运行中]");
+        let is_unread_done = item.meta.starts_with("[Done]") || item.meta.starts_with("[已完成]");
+        let spinner_sym = match (tick / 2) % 4 {
+            0 => "◐ ",
+            1 => "◓ ",
+            2 => "◑ ",
+            _ => "◒ ",
+        };
+
         let bar = if is_sel { "▎ " } else { "  " };
-        let bar_style = if is_sel {
+        let bar_style = if is_delete_armed {
+            with_bg(theme::error().add_modifier(Modifier::BOLD))
+        } else if is_sel {
             with_bg(theme::accent_bold())
         } else {
             with_bg(theme::faint())
         };
-        let dot = if item.active { "● " } else { "  " };
-        let dot_style = if item.active {
-            with_bg(theme::good())
+        // 绿色仅专属给 Done；运行中用动态旋转指示符；其余普通/已连接会话一律用默认灰色
+        let (dot, dot_style) = if is_delete_armed {
+            ("✕ ", with_bg(theme::error().add_modifier(Modifier::BOLD)))
+        } else if is_waiting {
+            ("◈ ", with_bg(theme::warn().add_modifier(Modifier::BOLD)))
+        } else if is_running {
+            (spinner_sym, with_bg(theme::accent_bold()))
+        } else if is_unread_done {
+            ("◉ ", with_bg(theme::good().add_modifier(Modifier::BOLD)))
+        } else if item.active {
+            ("● ", with_bg(theme::dim()))
         } else {
-            with_bg(theme::faint())
+            ("○ ", with_bg(theme::faint()))
         };
 
-        // 第 1 行：左 [标题] + 右 [最近时间]
-        let time_str = if item.meta.is_empty() {
+        // 第 1 行：左 [标题] + 右 [实时状态与最近时间 / 删除二次确认提示]
+        let time_str = if is_delete_armed {
+            " 再按 Ctrl+D 确认删除 ".to_string()
+        } else if item.meta.is_empty() {
             String::new()
         } else {
             format!(" {} ", item.meta)
@@ -659,15 +642,25 @@ fn draw_resume_picker(
         let time_w = time_str.width();
         let title_room = max_w.saturating_sub(4 + time_w + 1).max(6);
         let title_clipped = linebreak::clip(&item.label, title_room as u16);
-        let title_style = if is_sel || item.active {
+        let title_style = if is_delete_armed {
+            with_bg(theme::error().add_modifier(Modifier::BOLD))
+        } else if is_sel || item.active || is_running || is_waiting || is_unread_done {
             with_bg(Style::new().fg(p.text).add_modifier(Modifier::BOLD))
         } else {
-            with_bg(theme::text())
-        };
-        let time_style = if is_sel {
-            with_bg(theme::accent())
-        } else {
             with_bg(theme::dim())
+        };
+        let time_style = if is_delete_armed {
+            with_bg(theme::error().add_modifier(Modifier::BOLD))
+        } else if is_waiting {
+            with_bg(theme::warn().add_modifier(Modifier::BOLD))
+        } else if is_running {
+            with_bg(theme::accent_bold())
+        } else if is_unread_done {
+            with_bg(theme::good().add_modifier(Modifier::BOLD))
+        } else if is_sel {
+            with_bg(theme::dim())
+        } else {
+            with_bg(theme::faint())
         };
         let line1_used = 4 + title_clipped.width() + time_w;
         let line1_gap = max_w.saturating_sub(line1_used);
@@ -680,20 +673,25 @@ fn draw_resume_picker(
             Span::styled(time_str, time_style),
         ]));
 
-        // 第 2 行：左 [#id · [当前目录] · 精简路径] + 右 [当前会话]
+        // 第 2 行：左 [#id · ▶ 正在运行的信息] + 右 [当前会话]
         let id_str = format!("#{}", short_id(&item.id));
-        let cwd_tag = if item.same_cwd { " [当前目录]" } else { "" };
         let active_tag = if item.active { " 当前会话 " } else { "" };
-        let fixed_w = 4 + id_str.width() + cwd_tag.width() + active_tag.width() + 4;
-        let path_room = max_w.saturating_sub(fixed_w);
-        let path_str = if !item.detail.is_empty() && path_room >= 6 {
-            format!(" · {}", shorten_path_left(&item.detail, path_room as u16))
+        let fixed_w = 4 + id_str.width() + active_tag.width() + 4;
+        let info_room = max_w.saturating_sub(fixed_w);
+        let live_str = if !item.detail.is_empty() && info_room >= 4 {
+            format!(" · {}", linebreak::clip(&item.detail, info_room as u16))
         } else {
             String::new()
         };
+        let live_style = if is_waiting {
+            with_bg(theme::warn())
+        } else if is_running {
+            with_bg(theme::accent())
+        } else {
+            with_bg(theme::dim())
+        };
 
-        let line2_used =
-            4 + id_str.width() + cwd_tag.width() + path_str.width() + active_tag.width();
+        let line2_used = 4 + id_str.width() + live_str.width() + active_tag.width();
         let line2_gap = max_w.saturating_sub(line2_used);
 
         let mut row2 = vec![
@@ -701,15 +699,12 @@ fn draw_resume_picker(
             Span::styled("  ", with_bg(Style::new())),
             Span::styled(id_str, with_bg(theme::faint())),
         ];
-        if !cwd_tag.is_empty() {
-            row2.push(Span::styled(cwd_tag, with_bg(theme::good())));
-        }
-        if !path_str.is_empty() {
-            row2.push(Span::styled(path_str, with_bg(theme::dim())));
+        if !live_str.is_empty() {
+            row2.push(Span::styled(live_str, live_style));
         }
         row2.push(Span::styled(" ".repeat(line2_gap), with_bg(Style::new())));
         if !active_tag.is_empty() {
-            row2.push(Span::styled(active_tag, with_bg(theme::good())));
+            row2.push(Span::styled(active_tag, with_bg(theme::dim())));
         }
         lines.push(Line::from(row2));
     }

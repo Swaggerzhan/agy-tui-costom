@@ -191,6 +191,7 @@ impl App {
         self.selection = None;
         self.dragging = false;
         self.dragging_scrollbar = false;
+        self.leader_pending = None;
     }
 
     /// 【并行会话】【无缝切换或按需恢复】已激活会话直接零延迟切换，冷会话保留当前后台会话并按需加载。
@@ -234,6 +235,15 @@ impl App {
     /// - `target_cwd`: 新会话工作目录
     pub(super) fn open_new_parallel_session(&mut self, target_cwd: String) {
         self.park_foreground_session(false);
+        self.clear_foreground_for_new_load(None, target_cwd.clone());
+        if let Some(client) = &self.client {
+            client.send(AcpCommand::NewSession { cwd: target_cwd });
+        }
+    }
+
+    /// 删除当前前台会话后直接开启空白新会话（不将已删除会话停泊回后台池）。
+    pub(super) fn reset_foreground_to_new_session(&mut self) {
+        let target_cwd = self.cwd.clone();
         self.clear_foreground_for_new_load(None, target_cwd.clone());
         if let Some(client) = &self.client {
             client.send(AcpCommand::NewSession { cwd: target_cwd });

@@ -31,6 +31,7 @@ impl SessionLiveStatus {
     ///
     /// 返回:
     /// - 对应状态的简短标签文本
+    #[allow(dead_code)]
     pub const fn badge_label(self) -> &'static str {
         match self {
             Self::WaitingInput => "待输入",

@@ -144,7 +144,7 @@ pub fn parse_wechat_command(raw: &str) -> Option<WechatCommand> {
         "ws" | "workspace" | "workspaces" | "cd" | "dir" | "工作区" => {
             Some(WechatCommand::Workspace(arg))
         }
-        "resume" | "switch" | "history" | "sessions" | "chat" | "会话" | "切换" | "恢复" => {
+        "session" | "resume" | "switch" | "history" | "sessions" | "chat" | "会话" | "切换" | "恢复" => {
             Some(WechatCommand::Resume(arg))
         }
         "stop" | "abort" | "interrupt" | "停止" | "中断" => Some(WechatCommand::Stop),

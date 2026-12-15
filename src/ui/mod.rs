@@ -628,7 +628,7 @@ pub fn draw(frame: &mut Frame, view: &ViewState<'_>, cache: &mut MdCache) -> Fra
         );
     }
     if let Some(picker) = view.picker {
-        overlay_hits.picker = overlay::draw_picker(frame, full, picker, view.hover);
+        overlay_hits.picker = overlay::draw_picker(frame, full, picker, view.hover, view.tick);
     }
     if let Some(wx) = view.wechat_login {
         wechat_qr::draw(frame, full, wx);

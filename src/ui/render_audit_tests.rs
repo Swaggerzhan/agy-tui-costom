@@ -478,7 +478,7 @@ fn home_screen_never_truncates_shortcuts_and_supports_clicking_actions_and_sessi
             .collect::<Vec<_>>()
             .join("\n");
         assert!(text.contains("agy-tui"), "missing title at {w}x{h}:\n{text}");
-        assert!(text.contains("/resume 恢复会话"), "missing resume hint at {w}x{h}:\n{text}");
+        assert!(text.contains("/session 恢复会话"), "missing session hint at {w}x{h}:\n{text}");
         assert!(text.contains("/help 帮助"), "help hint must never truncate at {w}x{h}:\n{text}");
         assert!(
             text.contains("排查 agy todo 展示与启动页布局"),

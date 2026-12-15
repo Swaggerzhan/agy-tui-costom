@@ -17,6 +17,7 @@ pub enum OverlayFooterAction {
     /// 关闭弹窗 / 拒绝权限 / 取消提问 / 收起补全（等效 `Esc`）
     Close,
     /// `/resume` 切换当前目录与全部会话范围（等效 `Tab`）
+    #[allow(dead_code)]
     ToggleResumeScope,
     /// URL 模式代理提问直接打开链接（等效 `O`）
     OpenUrl,

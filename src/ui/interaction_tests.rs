@@ -589,7 +589,7 @@ fn overlay_popups_and_drawers_support_mouse_hover_click_and_dismiss() {
         "clicking copy_id row should execute choice"
     );
 
-    // 2. `/resume` 弹窗：单击顶部范围标签页切换当前目录/全部会话
+    // 2. `/session` 弹窗：仅展示当前目录会话，不显示其他目录会话和范围切换标签
     app.recent_sessions = vec![
         SessionSummary {
             session_id: "sess-local".into(),
@@ -604,21 +604,13 @@ fn overlay_popups_and_drawers_support_mouse_hover_click_and_dismiss() {
             updated_at: chrono::Local::now().to_rfc3339(),
         },
     ];
-    app.submit_text("/resume".into());
+    app.submit_text("/session".into());
     term.draw(|f| app.render(f)).unwrap();
-    assert_eq!(app.picker.as_ref().unwrap().scope, ResumeScope::CurrentDir);
-    let all_tab = app
-        .last_hits
-        .overlay
-        .picker
-        .resume_tabs
-        .iter()
-        .find(|(_, s)| *s == ResumeScope::All)
-        .map(|(r, _)| *r)
-        .expect("resume All tab hitbox");
-    mouse(&mut app, MouseEventKind::Down(MouseButton::Left), all_tab.x + 1, all_tab.y);
-    mouse(&mut app, MouseEventKind::Up(MouseButton::Left), all_tab.x + 1, all_tab.y);
-    assert_eq!(app.picker.as_ref().unwrap().scope, ResumeScope::All);
+    let picker = app.picker.as_ref().unwrap();
+    assert_eq!(picker.scope, ResumeScope::CurrentDir);
+    assert!(app.last_hits.overlay.picker.resume_tabs.is_empty());
+    assert!(picker.items.iter().any(|i| i.id == "sess-local"));
+    assert!(!picker.items.iter().any(|i| i.id == "sess-other"));
     app.picker = None;
 
     // 3. 权限审批抽屉：鼠标悬停切高亮、单击直接确认并关闭抽屉

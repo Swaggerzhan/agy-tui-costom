@@ -618,7 +618,7 @@ impl App {
         self.toast("图片原文件不可用", true);
     }
 
-    fn jump_to_bottom(&mut self) {
+    pub(super) fn jump_to_bottom(&mut self) {
         let max_scroll = self
             .last_hits
             .total_body_rows

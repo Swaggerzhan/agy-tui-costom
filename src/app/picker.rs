@@ -1,14 +1,16 @@
 //! 权限审批抽屉与模态选择器（模型/思考等级/模式/历史会话/主题/状态/帮助）交互。
 
+use std::time::Instant;
+
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
-use crate::acp::{AcpCommand, SessionSummary};
+use crate::acp::AcpCommand;
 use crate::clipboard;
 use crate::theme;
 use crate::transcript::short_id;
 use crate::ui::overlay::{
-    PickerItem, PickerKind, PickerState, ResumeScope, format_relative_time, parse_timestamp_secs,
-    same_directory,
+    PickerItem, PickerKind, PickerState, RESUME_DELETE_CONFIRM_TIMEOUT, ResumeScope,
+    format_relative_time, parse_timestamp_secs, same_directory,
 };
 use crate::ui::rows::ToolLabelStyle;
 
@@ -79,14 +81,32 @@ impl App {
         let Some(picker) = &mut self.picker else {
             return;
         };
+        if picker.kind == PickerKind::Resume
+            && key.modifiers.contains(KeyModifiers::CONTROL)
+            && matches!(key.code, KeyCode::Char('d' | 'D'))
+        {
+            let Some(target_id) = picker.selected_item().map(|item| item.id.clone()) else {
+                return;
+            };
+            let confirmed = picker.delete_confirm.as_ref().is_some_and(|(id, at)| {
+                id == &target_id && at.elapsed() < RESUME_DELETE_CONFIRM_TIMEOUT
+            });
+            if confirmed {
+                picker.delete_confirm = None;
+                self.delete_resume_session(target_id);
+            } else {
+                picker.delete_confirm = Some((target_id, Instant::now()));
+            }
+            return;
+        }
         let mut selection_moved = false;
         match key.code {
             KeyCode::Esc => {
+                if picker.delete_confirm.take().is_some() {
+                    return;
+                }
                 self.dismiss_picker();
                 return;
-            }
-            KeyCode::Tab | KeyCode::BackTab if picker.kind == PickerKind::Resume => {
-                picker.toggle_scope();
             }
             KeyCode::Up => {
                 picker.move_up();
@@ -116,6 +136,7 @@ impl App {
                         | PickerKind::Wechat
                 ) =>
             {
+                picker.delete_confirm = None;
                 picker.query.pop();
                 picker.selected = 0;
                 selection_moved = true;
@@ -134,11 +155,13 @@ impl App {
                     && !key.modifiers.contains(KeyModifiers::CONTROL)
                     && !key.modifiers.contains(KeyModifiers::ALT) =>
             {
+                picker.delete_confirm = None;
                 picker.query.push(c);
                 picker.selected = 0;
                 selection_moved = true;
             }
             KeyCode::Enter => {
+                picker.delete_confirm = None;
                 self.confirm_picker_selection();
                 return;
             }
@@ -203,6 +226,10 @@ impl App {
             }
             PickerKind::Resume => {
                 self.load_session(item.id);
+            }
+            PickerKind::Commands => {
+                let cmd = format!("/{}", item.id);
+                self.submit_text(cmd);
             }
             PickerKind::UserMessages => {
                 if let Ok(eid) = item.id.parse::<u64>()
@@ -345,40 +372,213 @@ impl App {
         ));
     }
 
-    fn build_resume_items(&self) -> Vec<PickerItem> {
-        let cur = self.transcript.session_id.as_deref();
-        let mut seen = std::collections::HashSet::new();
-        let mut out = Vec::new();
+    /// 提取会话当前正在执行的实时活动摘要（工具调用、后台任务、子代理、生成/思考、排队与待输入）。
+    fn summarize_live_activity(
+        has_permission: bool,
+        has_elicitation: bool,
+        transcript: &crate::transcript::Transcript,
+        background: &crate::background::BackgroundTracker,
+        subagents: &crate::subagent::Tracker,
+        is_generating: bool,
+        queued_count: usize,
+    ) -> String {
+        let mut parts: Vec<String> = Vec::new();
+        if has_permission {
+            parts.push("等待权限确认".into());
+        } else if has_elicitation {
+            parts.push("等待提问回复".into());
+        } else {
+            // 1. 最近一条仍在运行中的工具调用（限于当前回合）
+            for entry in transcript.entries.iter().rev() {
+                if matches!(entry.kind, crate::transcript::EntryKind::User { .. }) {
+                    break;
+                }
+                if let crate::transcript::EntryKind::Tool {
+                    name,
+                    title,
+                    status,
+                    ..
+                } = &entry.kind
+                {
+                    let terminal = matches!(
+                        status.trim().to_ascii_lowercase().as_str(),
+                        "completed" | "failed" | "error" | "cancelled" | "canceled" | "done" | "succeeded"
+                    );
+                    if !terminal {
+                        let label = if !title.trim().is_empty() {
+                            title.trim().to_string()
+                        } else {
+                            name.trim().to_string()
+                        };
+                        if !label.is_empty() {
+                            parts.push(label);
+                        }
+                        break;
+                    }
+                }
+            }
+        }
 
-        // 1. 优先置顶展示并行池中活跃的会话（含新建后尚未被 ListSessions 返回的会话）
-        for slot in self.parallel_sessions.values() {
-            seen.insert(slot.session_id.clone());
-            let st = slot.live_status();
-            let rel = format_relative_time(&slot.updated_at);
-            let meta = if rel.is_empty() {
-                format!("[{}]", st.badge_label())
+        // 2. 运行中的后台任务
+        let bg_tasks = background.running_tasks();
+        if bg_tasks.len() == 1 {
+            parts.push(format!("后台: {}", bg_tasks[0].label));
+        } else if bg_tasks.len() > 1 {
+            parts.push(format!("后台 {} 个运行中", bg_tasks.len()));
+        }
+
+        // 3. 运行中的子代理
+        let running_subs: Vec<&crate::subagent::Agent> = subagents
+            .agents
+            .iter()
+            .filter(|a| !a.phase.finished())
+            .collect();
+        if running_subs.len() == 1 {
+            parts.push(format!("子代理: {}", running_subs[0].role_label()));
+        } else if running_subs.len() > 1 {
+            parts.push(format!("子代理 {} 个运行中", running_subs.len()));
+        }
+
+        // 4. 若仍在生成但无具体工具/子代理，区分思考中与生成回复中
+        if parts.is_empty() && is_generating {
+            let thinking = transcript.entries.iter().rev().any(|e| {
+                matches!(
+                    e.kind,
+                    crate::transcript::EntryKind::Thought { elapsed: None, .. }
+                )
+            });
+            parts.push(if thinking {
+                "思考中…".into()
             } else {
-                format!("[{}] {rel}", st.badge_label())
-            };
-            out.push(PickerItem {
-                id: slot.session_id.clone(),
-                label: slot.display_title(),
-                detail: slot.cwd.clone(),
-                meta,
-                same_cwd: same_directory(&slot.cwd, &self.cwd),
-                active: false,
+                "生成回复中…".into()
             });
         }
 
-        // 2. 合入历史会话列表，并为每条标注实时状态（运行中 / 待输入 / 已激活 / 未激活）
-        let mut sessions: Vec<&SessionSummary> = self.recent_sessions.iter().collect();
-        sessions.sort_by(|a, b| {
-            let ta = parse_timestamp_secs(&a.updated_at).unwrap_or(0);
-            let tb = parse_timestamp_secs(&b.updated_at).unwrap_or(0);
-            tb.cmp(&ta)
-        });
-        for s in sessions {
-            if !seen.insert(s.session_id.clone()) {
+        if queued_count > 0 {
+            parts.push(format!("排队 {queued_count}"));
+        }
+
+        if parts.is_empty() {
+            String::new()
+        } else {
+            format!("▶ {}", parts.join(" · "))
+        }
+    }
+
+    fn build_resume_items(&self) -> Vec<PickerItem> {
+        use super::session_slot::SessionLiveStatus;
+
+        let cur = self.transcript.session_id.as_deref();
+        let mut seen = std::collections::HashSet::new();
+        let mut ranked: Vec<(u8, bool, i64, PickerItem)> = Vec::new();
+
+        let format_meta = |st: SessionLiveStatus, updated_at: &str| -> String {
+            let rel = format_relative_time(updated_at);
+            let badge = match st {
+                SessionLiveStatus::WaitingInput => Some("待输入"),
+                SessionLiveStatus::Running => Some("运行中"),
+                SessionLiveStatus::ActiveIdle { unread_done: true } => Some("Done"),
+                // 已连接但空闲的会话不显示“已激活/已连接”，保持与普通历史会话一致的默认灰色
+                SessionLiveStatus::ActiveIdle { unread_done: false }
+                | SessionLiveStatus::Inactive => None,
+            };
+            match (badge, rel.is_empty()) {
+                (Some(b), true) => format!("[{b}]"),
+                (Some(b), false) => format!("[{b}] {rel}"),
+                (None, _) => rel,
+            }
+        };
+
+        // 1. 当前前台会话（始终属于当前目录）
+        if self.active_worker.is_none()
+            && let Some(cur_sid) = cur
+            && !cur_sid.is_empty()
+        {
+            seen.insert(cur_sid.to_string());
+            let title = self
+                .transcript
+                .title
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned)
+                .or_else(|| {
+                    self.recent_sessions
+                        .iter()
+                        .find(|s| s.session_id == cur_sid && !s.title.trim().is_empty())
+                        .map(|s| s.title.clone())
+                })
+                .unwrap_or_else(|| format!("未命名会话 #{}", short_id(cur_sid)));
+            let updated_at = self
+                .recent_sessions
+                .iter()
+                .find(|s| s.session_id == cur_sid)
+                .map(|s| s.updated_at.clone())
+                .unwrap_or_default();
+            let st = self.current_session_live_status();
+            let live_info = Self::summarize_live_activity(
+                self.permission.is_some(),
+                self.elicitation.is_some(),
+                &self.transcript,
+                &self.background,
+                &self.subagents,
+                self.is_generating(),
+                self.queued_messages.len(),
+            );
+            let ts = parse_timestamp_secs(&updated_at).unwrap_or(i64::MAX);
+            ranked.push((
+                st.sort_rank(),
+                true,
+                ts,
+                PickerItem {
+                    id: cur_sid.to_string(),
+                    label: title,
+                    detail: live_info,
+                    meta: format_meta(st, &updated_at),
+                    same_cwd: true,
+                    active: true,
+                },
+            ));
+        }
+
+        // 2. 后台并行池中属于当前目录的活跃会话（排除独立 Worker）
+        for slot in self.parallel_sessions.values() {
+            if slot.worker.is_some()
+                || slot.session_id.is_empty()
+                || !same_directory(&slot.cwd, &self.cwd)
+                || !seen.insert(slot.session_id.clone())
+            {
+                continue;
+            }
+            let st = slot.live_status();
+            let live_info = Self::summarize_live_activity(
+                slot.permission.is_some(),
+                slot.elicitation.is_some(),
+                &slot.transcript,
+                &slot.background,
+                &slot.subagents,
+                slot.is_generating(),
+                slot.queued_messages.len(),
+            );
+            let ts = parse_timestamp_secs(&slot.updated_at).unwrap_or(0);
+            ranked.push((
+                st.sort_rank(),
+                false,
+                ts,
+                PickerItem {
+                    id: slot.session_id.clone(),
+                    label: slot.display_title(),
+                    detail: live_info,
+                    meta: format_meta(st, &slot.updated_at),
+                    same_cwd: true,
+                    active: false,
+                },
+            ));
+        }
+
+        // 3. 历史会话列表中严格属于当前目录的会话
+        for s in &self.recent_sessions {
+            if !same_directory(&s.cwd, &self.cwd) || !seen.insert(s.session_id.clone()) {
                 continue;
             }
             let title = if s.title.trim().is_empty() {
@@ -387,22 +587,30 @@ impl App {
                 s.title.clone()
             };
             let st = self.session_live_status_for(&s.session_id);
-            let rel = format_relative_time(&s.updated_at);
-            let meta = if rel.is_empty() {
-                format!("[{}]", st.badge_label())
-            } else {
-                format!("[{}] {rel}", st.badge_label())
-            };
-            out.push(PickerItem {
-                id: s.session_id.clone(),
-                label: title,
-                detail: s.cwd.clone(),
-                meta,
-                same_cwd: same_directory(&s.cwd, &self.cwd),
-                active: cur == Some(s.session_id.as_str()),
-            });
+            let ts = parse_timestamp_secs(&s.updated_at).unwrap_or(0);
+            ranked.push((
+                st.sort_rank(),
+                cur == Some(s.session_id.as_str()),
+                ts,
+                PickerItem {
+                    id: s.session_id.clone(),
+                    label: title,
+                    detail: String::new(),
+                    meta: format_meta(st, &s.updated_at),
+                    same_cwd: true,
+                    active: cur == Some(s.session_id.as_str()),
+                },
+            ));
         }
-        out
+
+        // 待输入 > 运行中 > 已完成 > 已激活 > 历史会话；同级当前会话优先，其次按时间倒序
+        ranked.sort_by(|a, b| {
+            a.0.cmp(&b.0)
+                .then_with(|| b.1.cmp(&a.1))
+                .then_with(|| b.2.cmp(&a.2))
+        });
+
+        ranked.into_iter().map(|(_, _, _, item)| item).collect()
     }
 
     pub(super) fn refresh_resume_picker_items(&mut self) {
@@ -415,17 +623,124 @@ impl App {
         }
         let items = self.build_resume_items();
         if let Some(picker) = &mut self.picker {
-            let prev_empty_cur = picker.current_dir_count() == 0;
             picker.items = items;
-            if prev_empty_cur && picker.current_dir_count() > 0 && picker.query.is_empty() {
-                picker.scope = ResumeScope::CurrentDir;
-            }
+            picker.scope = ResumeScope::CurrentDir;
             let len = picker.filtered().len();
             if len == 0 {
                 picker.selected = 0;
             } else {
                 picker.selected = picker.selected.min(len - 1);
             }
+            let keep_confirm = picker.delete_confirm.as_ref().is_some_and(|(id, at)| {
+                at.elapsed() < RESUME_DELETE_CONFIRM_TIMEOUT
+                    && picker.filtered().iter().any(|(_, item)| &item.id == id)
+            });
+            if !keep_confirm {
+                picker.delete_confirm = None;
+            }
+        }
+    }
+
+    /// 在 `/session` 弹窗中双击 `Ctrl+D` 删除指定会话（调用 `agy conversations clean --yes` 并清理本地状态）。
+    fn delete_resume_session(&mut self, session_id: String) {
+        if session_id.trim().is_empty() {
+            return;
+        }
+        let is_foreground = self.active_worker.is_none()
+            && self.transcript.session_id.as_deref() == Some(session_id.as_str());
+        let in_parallel = self.parallel_sessions.contains_key(&session_id);
+        let in_recent = self
+            .recent_sessions
+            .iter()
+            .any(|s| s.session_id == session_id);
+
+        if is_foreground
+            && (self.is_generating() || self.permission.is_some() || self.elicitation.is_some())
+            && let Some(client) = self.active_client()
+        {
+            client.send(AcpCommand::Cancel {
+                session_id: session_id.clone(),
+            });
+        } else if let Some(slot) = self.parallel_sessions.get(&session_id)
+            && matches!(
+                slot.live_status(),
+                super::session_slot::SessionLiveStatus::Running
+                    | super::session_slot::SessionLiveStatus::WaitingInput
+            )
+            && slot.backend_id == 0
+            && let Some(client) = &self.client
+        {
+            client.send(AcpCommand::Cancel {
+                session_id: session_id.clone(),
+            });
+        }
+
+        if let Err(err) =
+            self.delete_persisted_session(&session_id, is_foreground || in_parallel, in_recent)
+        {
+            self.toast(format!("删除会话失败：{err}"), true);
+            return;
+        }
+
+        self.deleted_sessions.insert(session_id.clone());
+        self.recent_sessions.retain(|s| s.session_id != session_id);
+        self.parallel_sessions.remove(&session_id);
+        if is_foreground {
+            self.reset_foreground_to_new_session();
+        }
+        self.refresh_resume_picker_items();
+        if let Some(client) = &self.client {
+            client.send(AcpCommand::ListSessions { cwd: None });
+        }
+        self.sync_wechat_state();
+        self.toast(format!("已删除会话 #{}", short_id(&session_id)), false);
+    }
+
+    fn delete_persisted_session(
+        &self,
+        session_id: &str,
+        is_in_memory: bool,
+        in_recent: bool,
+    ) -> Result<(), String> {
+        #[cfg(test)]
+        {
+            let _ = (session_id, is_in_memory, in_recent);
+            Ok(())
+        }
+        #[cfg(not(test))]
+        {
+            use std::process::{Command, Stdio};
+
+            let (program, _) =
+                crate::worker::parse_command_line(&self.workers.default_acp_cmd);
+            let is_agy = std::path::Path::new(&program)
+                .file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| {
+                    name.eq_ignore_ascii_case("agy") || name.eq_ignore_ascii_case("agy.exe")
+                });
+            if !is_agy {
+                return Err("当前 ACP 后端不支持直接删除会话".to_string());
+            }
+            let output = Command::new(&program)
+                .args(["conversations", "clean", "--yes", "--", session_id])
+                .stdin(Stdio::null())
+                .output()
+                .map_err(|e| format!("无法执行 {program}: {e}"))?;
+            if output.status.success() {
+                return Ok(());
+            }
+            let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+            let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
+            let combined = if !stderr.is_empty() { stderr } else { stdout };
+            if is_in_memory && !in_recent && combined.to_ascii_lowercase().contains("not found") {
+                return Ok(());
+            }
+            Err(if combined.is_empty() {
+                format!("退出码 {}", output.status)
+            } else {
+                combined
+            })
         }
     }
 
@@ -434,14 +749,8 @@ impl App {
             client.send(AcpCommand::ListSessions { cwd: None });
         }
         let items = self.build_resume_items();
-        let has_current_dir = items.iter().any(|i| i.same_cwd);
-        let scope = if has_current_dir {
-            ResumeScope::CurrentDir
-        } else {
-            ResumeScope::All
-        };
-        let mut picker = PickerState::new(PickerKind::Resume, "恢复历史会话", items, 0);
-        picker.scope = scope;
+        let mut picker = PickerState::new(PickerKind::Resume, "会话列表", items, 0);
+        picker.scope = ResumeScope::CurrentDir;
         picker.current_cwd = self.cwd.clone();
         if let Some(pos) = picker.filtered().iter().position(|(_, item)| item.active) {
             picker.selected = pos;
@@ -711,29 +1020,57 @@ impl App {
         ));
     }
 
+    /// 打开命令面板（`Ctrl+P`）：汇总本地内置命令与 ACP 后端斜杠命令，支持模糊检索并回车执行。
+    pub(super) fn open_command_palette(&mut self) {
+        let mut seen = std::collections::HashSet::new();
+        let mut items = Vec::new();
+        for &(name, desc) in super::LOCAL_COMMANDS {
+            if seen.insert(name.to_ascii_lowercase()) {
+                items.push(PickerItem::simple(name, format!("/{name}"), desc, false));
+            }
+        }
+        for cmd in &self.available_commands {
+            let name = cmd.name.trim().trim_start_matches('/');
+            if name.is_empty() || !seen.insert(name.to_ascii_lowercase()) {
+                continue;
+            }
+            items.push(PickerItem::simple(
+                name,
+                format!("/{name}"),
+                cmd.description.clone(),
+                false,
+            ));
+        }
+        self.picker = Some(PickerState::new(
+            PickerKind::Commands,
+            "命令面板 (Ctrl+P)",
+            items,
+            0,
+        ));
+    }
+
     pub(super) fn open_help_picker(&mut self) {
         let rows = [
-            ("Enter / Shift+Enter", "发送消息 / 输入换行（亦支持 Ctrl+J、Alt+Enter）"),
+            ("Ctrl+N (Leader)", "前缀键：q 退出 · m 模型 · l 清空输入/下个会话 · h/j/k 切会话"),
+            ("Ctrl+P", "打开命令面板（支持模糊过滤执行全部 / 命令）"),
+            ("Ctrl+U / Ctrl+D", "正文半页向上 / 向下滚动（已禁用 PgUp/PgDn）"),
+            ("Home / End", "滚回对话顶部 / 滚到底部并恢复自动跟随"),
+            ("Alt+K / Alt+J / Alt+U", "跳到上一条 / 下一条 / 最后一条用户消息"),
+            ("Alt+B/F · Ctrl/Alt+←/→", "输入框按词向左 / 向右移动光标"),
+            ("Enter / Shift+Enter", "发送消息 / 输入换行（亦支持 Ctrl+Enter、Alt+Enter、Ctrl+J）"),
+            ("Ctrl+K / Delete", "删到行尾 / 向后删除字符"),
+            ("Ctrl+A / Ctrl+E", "光标移至输入框最开头 / 最末尾"),
+            ("Ctrl+G (Alt+G)", "用 $EDITOR 打开输入框正文，保存退出后替换"),
+            ("Ctrl+O", "展开 / 折叠全部思考过程与长 Diff / 工具详情"),
             ("Ctrl+S / ↑(空输入框)", "运行中立即并发插话发送（或发出队首） / 撤回排队消息到输入框"),
-            ("/queue [queue|steer]", "切换生成期消息策略（排队等待 / 即时插话）或管理待发队列"),
-            ("Ctrl+A / Ctrl+E", "光标移至输入框最开头 / 最末尾（Home/End 移至当前行首尾）"),
-            ("Ctrl+G (Alt+G)", "用 $EDITOR / notepad.exe 打开输入框正文，保存退出后替换"),
             ("Ctrl+V / Alt+V / 拖拽", "粘贴截图/图片或大段文本（自动折叠为原子块，退格一键删除）"),
-            ("/image [路径]", "手动粘贴剪贴板图片或附加指定本地图片"),
-            ("Shift + Tab", "快速循环切换执行模式 (default / accept-edits / plan)"),
-            ("Ctrl + B", "显示 / 隐藏右侧边栏"),
-            ("Ctrl + T / /todos", "展开 / 收起待办 Todos（/todos [compact|expand] 默认单行）"),
-            ("/thought [compact|preview]", "配置思考展示形态：单行收起 / 末尾 3 行预览 / 展开全部"),
-            ("Ctrl + O", "展开 / 折叠全部思考过程与长 Diff / 工具详情"),
-            ("PgUp / PgDn / 滚轮", "滚动对话内容；End 回到底部恢复跟随"),
-            ("Esc", "中断当前生成 / 关闭浮层 / 清空输入框"),
+            ("Shift + Tab", "循环切换执行模式 (default / accept-edits / plan)"),
+            ("Ctrl + B / Ctrl + T", "显示或隐藏右侧边栏 / 展开或收起待办 Todos"),
+            ("Ctrl+C / Esc", "中断当前生成 / 关闭浮层 / 清空输入框"),
             ("/model · /effort · /mode", "交互式切换模型、思考等级、执行模式"),
-            ("/resume · /new", "按当前目录/全部与最近时间搜索恢复会话（Tab 切换范围）"),
-            ("/theme · /bg", "14 套内置配色 + 自定义 JSON (/theme export|reload|dir) / 透明背景"),
-            ("/tools [zh|en|toggle]", "切换工具描述风格：中文标签 / 语义英文 (Ran · Read · Edited · Explored)"),
-            ("/wechat [on|off|login]", "微信扫码接入、开关异步守护与状态查询（发图暂存，/end 提交）"),
-            ("/copy [n|all] · /mouse", "复制回答原文 / 开关鼠标捕获；直接左键拖选松手自动复制"),
-            ("鼠标拖拽 / 点击", "左键拖选正文或侧边栏松手即复制（不串栏）；点击展开或开链接"),
+            ("/session · /new", "切换或双击 Ctrl+D 删除当前目录会话（含运行状态） / 新建会话"),
+            ("/theme · /bg · /tools", "切换配色主题 / 透明背景 / 中英文工具描述风格"),
+            ("/wechat · /copy · /mouse", "微信桥接 / 复制回答原文 / 开关鼠标捕获"),
         ];
         let items = rows
             .iter()

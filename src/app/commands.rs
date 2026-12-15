@@ -112,7 +112,7 @@ impl App {
                 }
                 true
             }
-            "resume" => {
+            "session" | "sessions" => {
                 self.open_resume_picker();
                 true
             }

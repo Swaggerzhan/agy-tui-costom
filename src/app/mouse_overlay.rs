@@ -91,6 +91,7 @@ impl App {
                     && p.selected != *idx
                 {
                     p.selected = *idx;
+                    p.delete_confirm = None;
                     sel_changed = true;
                 }
                 if sel_changed {
@@ -111,6 +112,7 @@ impl App {
                     && p.selected != *idx
                 {
                     p.selected = *idx;
+                    p.delete_confirm = None;
                     self.preview_selected_theme();
                     return true;
                 }
