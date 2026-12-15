@@ -18,6 +18,7 @@ use crate::theme;
 
 use super::input_text_width;
 use super::pulse_line::draw_scrollbar;
+use super::rows::ToolLabelStyle;
 
 /// 输入框顶部单张缩略图卡片的屏幕命中热区。
 #[derive(Debug, Clone)]
@@ -44,6 +45,7 @@ pub(super) struct InputBoxStatus<'a> {
     pub queued_count: usize,
     pub queued_head_preview: Option<&'a str>,
     pub busy: bool,
+    pub tool_labels: ToolLabelStyle,
 }
 
 /// 计算输入框顶部图片缩略图条所需额外内部行数（3 行缩略图 + 1 行分隔空行；空间不足时自动折叠为 0）。
@@ -125,16 +127,29 @@ pub(super) fn draw_input_box(
         .border_type(BorderType::Rounded)
         .border_style(border_style);
 
+    let lang = status.tool_labels;
+    let is_en = lang.is_en();
     // 先确定右标题及其占宽，再按剩余宽度计算左标题预算，杜绝中窄屏左右标题重叠
     let right_title: Option<(String, Style)> = if !status.pending_images.is_empty() {
+        let n = status.pending_images.len();
         let badge = if strip_h > 0 && area.width >= 52 {
-            format!(" 已附 {} 张图片 · 左键查看/右键移除 ", status.pending_images.len())
+            if is_en {
+                format!(" {n} image(s) · Click view / R-click remove ")
+            } else {
+                format!(" 已附 {n} 张图片 · 左键查看/右键移除 ")
+            }
+        } else if is_en {
+            format!(" {n} image(s) ")
         } else {
-            format!(" 已附 {} 张图片 ", status.pending_images.len())
+            format!(" 已附 {n} 张图片 ")
         };
         Some((badge, theme::md_image()))
     } else if status.queued_count > 1 && area.width >= 58 {
-        Some((" Ctrl+S 立即插话 · ↑ 撤回 ".to_string(), theme::dim()))
+        Some((
+            lang.pick(" Ctrl+S 立即插话 · ↑ 撤回 ", " Ctrl+S steer · ↑ recall ")
+                .to_string(),
+            theme::dim(),
+        ))
     } else {
         None
     };
@@ -144,7 +159,13 @@ pub(super) fn draw_input_box(
 
     if overflowing {
         let label = if status.queued_count > 0 {
-            format!(" 第 {}/{total_lines} 行 · 队列 {} 条 ", cur_row + 1, status.queued_count)
+            if is_en {
+                format!(" Line {}/{total_lines} · Queue {} ", cur_row + 1, status.queued_count)
+            } else {
+                format!(" 第 {}/{total_lines} 行 · 队列 {} 条 ", cur_row + 1, status.queued_count)
+            }
+        } else if is_en {
+            format!(" Line {}/{total_lines} ", cur_row + 1)
         } else {
             format!(" 第 {}/{total_lines} 行 ", cur_row + 1)
         };
@@ -163,15 +184,16 @@ pub(super) fn draw_input_box(
         } else {
             String::new()
         };
-        block = block.title_top(
-            Line::styled(
-                format!(" 待发 {} 条{head} ", status.queued_count),
-                theme::accent(),
-            )
-            .left_aligned(),
-        );
+        let q_title = if is_en {
+            format!(" Pending {}{head} ", status.queued_count)
+        } else {
+            format!(" 待发 {} 条{head} ", status.queued_count)
+        };
+        block = block.title_top(Line::styled(q_title, theme::accent()).left_aligned());
     } else if is_steer_busy {
-        block = block.title_top(Line::styled(" ▸ 即时插话 ", theme::warn()).left_aligned());
+        block = block.title_top(
+            Line::styled(lang.pick(" ▸ 即时插话 ", " ▸ Steer "), theme::warn()).left_aligned(),
+        );
     }
 
     if let Some((badge, style)) = right_title
@@ -280,20 +302,36 @@ pub(super) fn draw_input_box(
 
     if editor.is_empty() {
         let placeholder = if is_home {
-            "/ 命令 · # Skill · @ 文件 · Ctrl+V 贴图 · 拖拽图片直传"
+            lang.pick(
+                "/ 命令 · # Skill · @ 文件 · Ctrl+V 贴图 · 拖拽图片直传",
+                "/ commands · # skills · @ files · Ctrl+V paste image · drag & drop",
+            )
         } else if status.queued_count > 1 {
-            "继续输入加入队尾 · /queue 管理待发队列"
+            lang.pick(
+                "继续输入加入队尾 · /queue 管理待发队列",
+                "Type to queue next · /queue to manage",
+            )
         } else if status.queued_count == 1 {
-            "队列中有 1 条待发 · ↑ 撤回编辑 · Ctrl+S 立即插话"
+            lang.pick(
+                "队列中有 1 条待发 · ↑ 撤回编辑 · Ctrl+S 立即插话",
+                "1 pending · ↑ recall · Ctrl+S steer now",
+            )
         } else if status.busy {
             match status.queued_mode {
-                QueuedMode::SendImmediately => {
-                    "即时插话：Enter 直接并发发送 · /queue queue 切回排队"
-                }
-                QueuedMode::Queue => "生成中：Enter 加入待发队列 · Ctrl+S 立即插话",
+                QueuedMode::SendImmediately => lang.pick(
+                    "即时插话：Enter 直接并发发送 · /queue queue 切回排队",
+                    "Steer mode: Enter sends immediately · /queue queue to switch back",
+                ),
+                QueuedMode::Queue => lang.pick(
+                    "生成中：Enter 加入待发队列 · Ctrl+S 立即插话",
+                    "Running: Enter queues message · Ctrl+S sends now",
+                ),
             }
         } else {
-            "/ 命令 · # Skill · @ 文件 · Shift+Enter 换行 · Ctrl+O 展开细节"
+            lang.pick(
+                "/ 命令 · # Skill · @ 文件 · Shift+Enter 换行 · Ctrl+O 展开细节",
+                "/ commands · # skills · @ files · Shift+Enter newline · Ctrl+O expand",
+            )
         };
         frame.render_widget(
             Paragraph::new(Line::styled(
@@ -457,6 +495,7 @@ mod tests {
     fn queued_message_and_steer_mode_render_in_input_box_and_footer() {
         theme::init(ThemePreset::MiyuLavender, true);
         let mut app = App::new(None, "/tmp/demo".into(), None, false, true);
+        app.tool_labels = crate::ui::rows::ToolLabelStyle::Zh;
         app.connecting = false;
         app.transcript.session_id = Some("sess-1".into());
         app.busy = true;
@@ -500,5 +539,23 @@ mod tests {
             steer_screen.contains("即时插话"),
             "footer should show steer mode badge:\n{steer_screen}"
         );
+
+        // 切回英文模式验证 Pending / Queue / Steer 同步切换
+        app.tool_labels = crate::ui::rows::ToolLabelStyle::Semantic;
+        app.queued_mode = QueuedMode::Queue;
+        terminal.draw(|f| app.render(f)).unwrap();
+        let en_queued = buffer_text(terminal.backend().buffer(), 100, 30);
+        assert!(
+            en_queued.contains("Pending 2: 后续再排查测试"),
+            "expected English Pending title:\n{en_queued}"
+        );
+        assert!(
+            en_queued.contains("Queue 2"),
+            "expected English Queue badge in footer:\n{en_queued}"
+        );
+        app.queued_mode = QueuedMode::SendImmediately;
+        terminal.draw(|f| app.render(f)).unwrap();
+        let en_steer = buffer_text(terminal.backend().buffer(), 100, 30);
+        assert!(en_steer.contains("Steer"), "expected English Steer indicator:\n{en_steer}");
     }
 }

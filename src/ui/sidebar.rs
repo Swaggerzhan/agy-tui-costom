@@ -28,6 +28,7 @@ const MAX_DEFAULT_SESSIONS: usize = 6;
 #[derive(Default, Debug, Clone)]
 pub struct SidebarHits {
     pub area: Rect,
+    pub quota_area: Rect,
     pub context_area: Rect,
     pub todo_area: Rect,
     pub todo_entry_id: Option<u64>,
@@ -43,10 +44,13 @@ pub struct SidebarData<'a> {
     pub cwd: &'a str,
     pub mode_label: &'a str,
     pub tier: Option<&'a str>,
+    #[allow(dead_code)]
     pub busy: bool,
+    #[allow(dead_code)]
     pub tick: usize,
     pub background_tasks: &'a [BackgroundTask],
     pub subagents: &'a [crate::subagent::Agent],
+    pub quota: &'a crate::quota::QuotaTracker,
     pub started_at: Instant,
     pub sidebar_workers: &'a [SidebarWorkerItem],
     pub sidebar_sessions: &'a [SidebarSessionItem],
@@ -320,13 +324,9 @@ pub fn draw(frame: &mut Frame, area: Rect, data: &SidebarData<'_>) -> SidebarHit
         }
     }
 
-    // 2.6 待办 Todos（始终保持多行排版）
-    let todo_rows = super::sidebar_telemetry::append_todos_section(&mut lines, data, w, hover_bg);
-
-    // 3. 当前会话遥测成组（Context 默认样式 + 紧邻 Usage）
-    let context_rows =
-        super::sidebar_telemetry::append_context_section(&mut lines, data, w, hover_bg);
-    super::sidebar_telemetry::append_usage_section(&mut lines, data, w);
+    // 2.6 账号配额 Usage（5h / 7d used% 进度条，替换原 Todos 与 Context/Token 区块）
+    let quota_rows =
+        super::sidebar_telemetry::append_quota_section(&mut lines, data, w, spinner, hover_bg);
 
     // 4. 跨会话切换区（发丝线隔开当前会话与切换面板：Workers + Sessions）
     let has_switch_sections =
@@ -565,24 +565,11 @@ pub fn draw(frame: &mut Frame, area: Rect, data: &SidebarData<'_>) -> SidebarHit
             .filter(|(row, _)| *row >= scroll && *row < visible_end)
             .map(|(row, entry)| (inner.y + (row - scroll) as u16, entry)),
     );
-    if let Some((start, end)) = todo_rows {
+    if let Some((start, end)) = quota_rows {
         let vis_start = start.max(scroll);
         let vis_end = end.min(visible_end);
         if vis_start < vis_end {
-            hits.todo_area = Rect::new(
-                inner.x,
-                inner.y + (vis_start - scroll) as u16,
-                inner.width,
-                (vis_end - vis_start) as u16,
-            );
-            hits.todo_entry_id = data.transcript.latest_plan_entry_id;
-        }
-    }
-    if let Some((start, end)) = context_rows {
-        let vis_start = start.max(scroll);
-        let vis_end = end.min(visible_end);
-        if vis_start < vis_end {
-            hits.context_area = Rect::new(
+            hits.quota_area = Rect::new(
                 inner.x,
                 inner.y + (vis_start - scroll) as u16,
                 inner.width,

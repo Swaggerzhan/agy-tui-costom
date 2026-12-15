@@ -12,6 +12,7 @@ use crate::ui::HoverTarget;
 /// 创建空白会话与指定 `width`、`height` 的测试终端。
 fn screen(width: u16, height: u16) -> (App, Terminal<TestBackend>) {
     let mut app = App::new(None, "workspace".into(), None, true, false);
+    app.tool_labels = crate::ui::rows::ToolLabelStyle::Zh;
     app.connecting = false;
     app.auto_follow = false;
     app.transcript.session_id = Some("parent".into());
@@ -423,29 +424,18 @@ fn agy_update_steps_renders_in_timeline_sidebar_and_narrow_todo_bar() {
         "timeline plan entry should default to single-line collapsed summary"
     );
 
-    // 3. 默认单行模式（todos_compact = true）：底部停靠单行待办条，侧边栏同步显示双列对齐的「待办  2/3」
+    // 3. 默认单行模式（todos_compact = true）：底部停靠单行待办条（侧边栏原待办位已改为配额 Usage）
     wide_term.draw(|f| app.render(f)).unwrap();
     let wide_text: String = (0..42)
         .map(|row| app.last_hits.screen_snapshot.slice_row_text(row, 0, 140))
         .collect::<Vec<_>>()
         .join("\n");
-    let todo_rect = app.last_hits.sidebar.todo_area;
-    assert!(todo_rect.width > 0 && todo_rect.height >= 3);
-    let side_todo_hdr = app
-        .last_hits
-        .screen_snapshot
-        .slice_row_text(todo_rect.y, todo_rect.x, todo_rect.right());
-    assert!(
-        side_todo_hdr.contains("待办") && side_todo_hdr.contains("2/3"),
-        "missing sidebar todo header: {side_todo_hdr:?}\n{wide_text}"
-    );
+    assert_eq!(app.last_hits.sidebar.todo_area.height, 0);
     assert!(
         wide_text.contains("待办 2/3") && wide_text.contains("Ctrl+T 展开"),
         "wide screen should dock single-line todo bar by default:\n{wide_text}"
     );
     assert!(wide_text.contains("补充单元测试"), "missing active step in view:\n{wide_text}");
-    assert!(mouse(&mut app, MouseEventKind::Moved, todo_rect.x + 1, todo_rect.y));
-    assert_eq!(app.hover, HoverTarget::SidebarTodo);
 
     // 4. 窄屏（无侧栏）默认单行停靠在底部，按 Ctrl+T 展开后再点击标题行可收起并再展开
     let mut narrow_term = Terminal::new(TestBackend::new(84, 28)).unwrap();

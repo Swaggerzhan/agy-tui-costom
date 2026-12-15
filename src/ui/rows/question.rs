@@ -489,6 +489,7 @@ mod tests {
     fn answering_elicitation_renders_expanded_qa_details_in_transcript_without_truncation() {
         theme::init(ThemePreset::MiyuLavender, true);
         let mut app = App::new(None, "/tmp/agy-tui".into(), None, true, false);
+        app.tool_labels = crate::ui::rows::ToolLabelStyle::Zh;
         app.connecting = false;
         app.busy = true;
         app.transcript.session_id = Some("sess-qa".into());

@@ -204,13 +204,17 @@ fn build_left_spans(
     push_item(view.mode_label, theme::faint(), Some(FooterChip::Mode));
     if view.queued_mode == QueuedMode::SendImmediately {
         push_item(
-            view.queued_mode.short_label(),
+            view.queued_mode.short_label_styled(view.tool_labels),
             theme::warn(),
             Some(FooterChip::Queue),
         );
     }
     if view.queued_count > 0 {
-        let q_label = format!("队列 {}", view.queued_count);
+        let q_label = if view.tool_labels.is_en() {
+            format!("Queue {}", view.queued_count)
+        } else {
+            format!("队列 {}", view.queued_count)
+        };
         push_item(&q_label, theme::accent(), Some(FooterChip::Queue));
     }
     if !view.background_tasks.is_empty() {
@@ -224,12 +228,14 @@ fn build_left_spans(
     (left_spans, used)
 }
 
-/// 分层组装右侧紧凑上下文与缓存命中率片段：统一格式 `414k/1M(39.5%,Σ95%)`，窄屏逐级降级保上下文占比。
+/// 分层组装右侧紧凑上下文进度条与缓存命中率片段：
+/// 统一格式 `▰▰▰▱▱▱ 414k/1M(41.4%,Σ95%)`，窄屏逐级降级保进度条与上下文占比。
 fn build_usage_spans(
     view: &ViewState<'_>,
     hovered: bool,
     avail: usize,
 ) -> (Vec<Span<'static>>, usize) {
+    const CTX_BAR_W: usize = 6;
     let p = theme::palette();
     let style_with_hover = |base: Style| {
         if hovered {
@@ -249,18 +255,38 @@ fn build_usage_spans(
         } else {
             theme::thought()
         };
+        let bar_fill_style = if pct >= 85.0 {
+            theme::error()
+        } else if pct >= 60.0 {
+            theme::warn()
+        } else {
+            theme::accent()
+        };
         let pct_style = if pct >= 60.0 {
             base_ctx_style.add_modifier(Modifier::BOLD)
         } else {
             base_ctx_style
         };
+        let filled = ((pct / 100.0) * CTX_BAR_W as f64)
+            .round()
+            .max(1.0) as usize;
+        let filled = filled.min(CTX_BAR_W);
+        let empty = CTX_BAR_W.saturating_sub(filled);
         let ratio = format!(
             "{}/{}",
             format_compact_tokens(view.transcript.context_used),
             format_compact_tokens(view.transcript.context_window),
         );
         let pct_text = format!("{pct:.1}%");
-        Some((ratio, pct_text, base_ctx_style, pct_style))
+        Some((
+            "▰".repeat(filled),
+            "▱".repeat(empty),
+            bar_fill_style,
+            ratio,
+            pct_text,
+            base_ctx_style,
+            pct_style,
+        ))
     } else {
         None
     };
@@ -278,8 +304,8 @@ fn build_usage_spans(
         None
     };
 
-    // 3 级紧凑退化：`414k/1M(39.5%,Σ95%)` -> `39.5%,Σ95%` -> `39.5%`
-    let build = |include_ratio: bool, include_cache: bool| {
+    // 5 级紧凑退化：`▰▰▰▱▱▱ 414k/1M(41.4%,Σ95%)` -> `▰▰▰▱▱▱ 414k/1M(41.4%)` -> `▰▰▰▱▱▱ 41.4%,Σ95%` -> `▰▰▰▱▱▱ 41.4%` -> `41.4%`
+    let build = |include_bar: bool, include_ratio: bool, include_cache: bool| {
         let mut spans: Vec<Span<'static>> = Vec::new();
         let mut width = 0usize;
         let push = |spans: &mut Vec<Span<'static>>, width: &mut usize, text: String, style: Style| {
@@ -287,7 +313,18 @@ fn build_usage_spans(
             spans.push(Span::styled(text, style_with_hover(style)));
         };
 
-        if let Some((ratio, pct_text, ratio_style, pct_style)) = &ctx_part {
+        if let Some((bar_filled, bar_empty, bar_style, ratio, pct_text, ratio_style, pct_style)) =
+            &ctx_part
+        {
+            if include_bar {
+                if !bar_filled.is_empty() {
+                    push(&mut spans, &mut width, bar_filled.clone(), *bar_style);
+                }
+                if !bar_empty.is_empty() {
+                    push(&mut spans, &mut width, bar_empty.clone(), theme::faint());
+                }
+                push(&mut spans, &mut width, " ".to_string(), theme::faint());
+            }
             if include_ratio {
                 push(&mut spans, &mut width, ratio.clone(), *ratio_style);
                 push(&mut spans, &mut width, "(".to_string(), theme::faint());
@@ -316,8 +353,14 @@ fn build_usage_spans(
         (spans, width)
     };
 
-    for (inc_ratio, inc_cache) in [(true, true), (false, true), (false, false)] {
-        let (spans, w) = build(inc_ratio, inc_cache);
+    for (inc_bar, inc_ratio, inc_cache) in [
+        (true, true, true),
+        (true, true, false),
+        (true, false, true),
+        (true, false, false),
+        (false, false, false),
+    ] {
+        let (spans, w) = build(inc_bar, inc_ratio, inc_cache);
         if w > 0 && w <= avail {
             return (spans, w);
         }
@@ -365,10 +408,10 @@ mod tests {
             x += u16::try_from(sym.width()).unwrap_or(1).max(1);
         }
 
-        // 1. 验证右侧统一采用 `414k/1M(41.4%,Σ95%)` 格式，不展示累计缓存数量
+        // 1. 验证右侧统一采用 `▰▰▱▱▱▱ 414k/1M(41.4%,Σ95%)` 格式，不展示累计缓存数量
         assert!(
-            row_text.contains("414k/1M(41.4%,Σ95%)"),
-            "expected unified compact usage: {row_text:?}"
+            row_text.contains("▰▰▱▱▱▱ 414k/1M(41.4%,Σ95%)"),
+            "expected unified compact usage with context progress bar: {row_text:?}"
         );
         assert!(row_text.contains("(main)"), "missing git branch: {row_text:?}");
 
@@ -377,24 +420,26 @@ mod tests {
             let byte_idx = row_text.find(needle).expect("needle in footer");
             row_text[..byte_idx].width() as u16
         };
+        let bar_col = find_col("▰▰▱▱▱▱");
         let ratio_col = find_col("414k/1M");
         let pct_col = find_col("41.4%");
         let cache_col = find_col("Σ95%");
         let branch_col = find_col("main");
 
+        assert_eq!(buf[(bar_col, footer_y)].fg, p.accent);
         assert_eq!(buf[(ratio_col, footer_y)].fg, p.thought);
         assert_eq!(buf[(pct_col, footer_y)].fg, p.thought);
         assert_eq!(buf[(cache_col, footer_y)].fg, p.good);
         assert_eq!(buf[(branch_col, footer_y)].fg, p.picked);
 
-        // 3. 验证 usage_cell 热区严格覆盖紧凑用量段，不偏移到路径/分支上
+        // 3. 验证 usage_cell 热区严格覆盖进度条与紧凑用量段，不偏移到路径/分支上
         let hit = app.last_hits.footer.usage_cell;
         assert_eq!(hit.y, footer_y);
-        assert_eq!(hit.x, ratio_col);
+        assert_eq!(hit.x, bar_col);
         assert!(hit.right() <= find_col("(main)"));
         assert!(app.last_hits.footer.model.width > 0, "footer model chip should be clickable");
 
-        // 4. 英文语义风格下同样统一保持 `414k/1M(41.4%,Σ95%)`
+        // 4. 英文语义风格下同样统一保持 `▰▰▱▱▱▱ 414k/1M(41.4%,Σ95%)`
         app.tool_labels = ToolLabelStyle::Semantic;
         term.draw(|f| app.render(f)).unwrap();
         let en_buf = term.backend().buffer();
@@ -406,8 +451,8 @@ mod tests {
             ex += u16::try_from(sym.width()).unwrap_or(1).max(1);
         }
         assert!(
-            en_row.contains("414k/1M(41.4%,Σ95%)"),
-            "expected unified en compact usage: {en_row:?}"
+            en_row.contains("▰▰▱▱▱▱ 414k/1M(41.4%,Σ95%)"),
+            "expected unified en compact usage with context bar: {en_row:?}"
         );
 
         let _ = std::fs::remove_dir_all(&dir);

@@ -147,6 +147,7 @@ impl ToolLabelStyle {
     ///
     /// 返回:
     /// - 如 `缓存 93%` / `Cache 93%` 或紧凑 `缓93%` / `C93%`
+    #[allow(dead_code)]
     pub fn cache_hit_label(self, pct: u64, compact: bool) -> String {
         match (self, compact) {
             (Self::Zh, false) => format!("缓存 {pct}%"),
@@ -224,6 +225,7 @@ impl ToolLabelStyle {
     }
 
     /// 返回侧边栏「上下文」区块标题。
+    #[allow(dead_code)]
     pub const fn sidebar_context_title(self) -> &'static str {
         match self {
             Self::Zh => "上下文",
@@ -232,6 +234,7 @@ impl ToolLabelStyle {
     }
 
     /// 返回侧边栏「用量」区块标题。
+    #[allow(dead_code)]
     pub const fn sidebar_usage_title(self) -> &'static str {
         match self {
             Self::Zh => "用量",
@@ -248,6 +251,7 @@ impl ToolLabelStyle {
     }
 
     /// 返回侧边栏可点击标题悬停时的轻量动作提示（透明模式下强化可交互感知）。
+    #[allow(dead_code)]
     pub fn sidebar_hover_action(self, kind: &str) -> &'static str {
         match (self, kind) {
             (Self::Zh, "status") => "详情 ▸",
@@ -259,6 +263,7 @@ impl ToolLabelStyle {
     }
 
     /// 返回侧边栏用量输入/输出统计行（无前导缩进，适配统一 0 列对齐网格）。
+    #[allow(dead_code)]
     pub fn sidebar_usage_io(self, input: &str, output: &str) -> String {
         match self {
             Self::Zh => format!("输入 {input} · 输出 {output}"),

@@ -63,18 +63,24 @@ impl App {
         if is_ctrl_char(key.code, key.modifiers, 'n') {
             self.windows_paste.reset();
             self.leader_pending = Some(Instant::now());
-            self.toast("Ctrl+N … (q 退出 · m 模型 · l 清空/下个 · h/j/k 切会话)", false);
+            self.toast(
+                self.tr(
+                    "Ctrl+N … (q 退出 · m 模型 · l 清空/下个 · h/j/k 切会话)",
+                    "Ctrl+N … (q quit · m model · l clear/next · h/j/k workers)",
+                ),
+                false,
+            );
             return;
         }
         if is_ctrl_char(key.code, key.modifiers, 'u') {
             self.windows_paste.reset();
-            let step = (self.last_hits.visible_body_rows / 2).max(1);
+            let step = (self.last_hits.visible_body_rows / 4).max(1);
             self.scroll_up(step);
             return;
         }
         if is_ctrl_char(key.code, key.modifiers, 'd') {
             self.windows_paste.reset();
-            let step = (self.last_hits.visible_body_rows / 2).max(1);
+            let step = (self.last_hits.visible_body_rows / 4).max(1);
             self.scroll_down(step);
             return;
         }
@@ -143,7 +149,12 @@ impl App {
                     if !text.is_empty() {
                         let count = text.chars().count();
                         clipboard::copy_text(&text);
-                        self.toast(format!("已复制选中内容 ({count} 字符)"), false);
+                        let msg = if self.tool_labels.is_en() {
+                            format!("Copied selection ({count} chars)")
+                        } else {
+                            format!("已复制选中内容 ({count} 字符)")
+                        };
+                        self.toast(msg, false);
                         return;
                     }
                 }
@@ -152,7 +163,13 @@ impl App {
                 } else if !self.editor.is_empty() || !self.pending_images.is_empty() {
                     self.editor.clear();
                     self.pending_images.clear();
-                    self.toast("已清空输入框（再按一次 Ctrl+C 退出）", false);
+                    self.toast(
+                        self.tr(
+                            "已清空输入框（再按一次 Ctrl+C 退出）",
+                            "Input cleared (press Ctrl+C again to quit)",
+                        ),
+                        false,
+                    );
                     self.last_ctrl_c = Some(Instant::now());
                 } else if self
                     .last_ctrl_c
@@ -161,7 +178,10 @@ impl App {
                     self.should_quit = true;
                 } else {
                     self.last_ctrl_c = Some(Instant::now());
-                    self.toast("再按一次 Ctrl+C 退出", false);
+                    self.toast(
+                        self.tr("再按一次 Ctrl+C 退出", "Press Ctrl+C again to quit"),
+                        false,
+                    );
                 }
                 return;
             }
@@ -171,9 +191,9 @@ impl App {
                 self.save_prefs();
                 self.toast(
                     if self.show_sidebar {
-                        "已开启右侧边栏"
+                        self.tr("已开启右侧边栏", "Sidebar shown")
                     } else {
-                        "已隐藏右侧边栏"
+                        self.tr("已隐藏右侧边栏", "Sidebar hidden")
                     },
                     false,
                 );
@@ -185,9 +205,9 @@ impl App {
                 self.transcript.toggle_all_details(self.all_expanded);
                 self.toast(
                     if self.all_expanded {
-                        "已展开全部思考与工具详情"
+                        self.tr("已展开全部思考与工具详情", "Expanded all thoughts & tool details")
                     } else {
-                        "已折叠全部思考与工具详情"
+                        self.tr("已折叠全部思考与工具详情", "Collapsed all thoughts & tool details")
                     },
                     false,
                 );
@@ -201,7 +221,10 @@ impl App {
                 if !expanded.trim().is_empty() || !self.pending_images.is_empty() {
                     self.submit_message(expanded, true);
                 } else if !self.send_queued_head_immediately() {
-                    self.toast("输入框与待发队列均为空", false);
+                    self.toast(
+                        self.tr("输入框与待发队列均为空", "Input and queue are empty"),
+                        false,
+                    );
                 }
                 return;
             }
@@ -572,11 +595,18 @@ impl App {
                 self.should_quit = true;
             }
             KeyCode::Char('m' | 'M') => {
-                self.open_config_picker("model", "选择模型", PickerKind::Model);
+                self.open_config_picker(
+                    "model",
+                    self.tr("选择模型", "Select Model"),
+                    PickerKind::Model,
+                );
             }
             KeyCode::Char('j' | 'J') => {
                 if !self.switch_to_worker_by_hotkey(1) {
-                    self.toast("当前没有可切换的子 Worker", false);
+                    self.toast(
+                        self.tr("当前没有可切换的子 Worker", "No worker sessions available"),
+                        false,
+                    );
                 }
             }
             KeyCode::Char('k' | 'K') => {
@@ -589,7 +619,7 @@ impl App {
                 if !self.editor.is_empty() || !self.pending_images.is_empty() {
                     self.editor.clear();
                     self.pending_images.clear();
-                    self.toast("已清空输入框", false);
+                    self.toast(self.tr("已清空输入框", "Input cleared"), false);
                 } else {
                     self.cycle_worker_session(1);
                 }
@@ -608,7 +638,7 @@ impl App {
             .map(|w| w.parent_session_id.clone())
             .filter(|id| !id.is_empty())
         else {
-            self.toast("当前已在主会话", false);
+            self.toast(self.tr("当前已在主会话", "Already in parent session"), false);
             return;
         };
         if self.parallel_sessions.contains_key(&parent_id) {
@@ -807,10 +837,10 @@ mod tests {
         app.scroll = 100;
         app.auto_follow = false;
 
-        // 1. Ctrl+U / Ctrl+D 半页翻页，且不删除输入或退出
+        // 1. Ctrl+U / Ctrl+D 1/4 页翻页，且不删除输入或退出
         app.editor.set_text("hello world foo");
         app.handle_key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL));
-        assert_eq!(app.scroll, 80);
+        assert_eq!(app.scroll, 90);
         assert_eq!(app.editor.text(), "hello world foo");
         app.handle_key(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::CONTROL));
         assert_eq!(app.scroll, 100);

@@ -416,11 +416,25 @@ pub(super) fn push_read_preview_rows(
         }
     }
     for notice in &preview.notices {
+        let localized = if tool_labels.is_en() {
+            if notice == "(空文件)" {
+                "(Empty file)".to_string()
+            } else if let Some(rest) = notice.strip_prefix("后续内容起始行：") {
+                format!("Continues at line {rest}")
+            } else {
+                notice.clone()
+            }
+        } else {
+            notice.clone()
+        };
         out.push(RenderRow {
             entry_id,
             spans: vec![
                 Span::raw(" "),
-                Span::styled(linebreak::clip(notice, width.saturating_sub(2)), theme::faint()),
+                Span::styled(
+                    linebreak::clip(&localized, width.saturating_sub(2)),
+                    theme::faint(),
+                ),
             ],
             links: Vec::new(),
             buttons: Vec::new(),

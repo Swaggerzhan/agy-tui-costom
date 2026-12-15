@@ -341,7 +341,10 @@ pub(super) fn build_tool(
                     entry_id,
                     spans: vec![
                         Span::raw(" "),
-                        Span::styled("(无文本变更)", theme::faint()),
+                        Span::styled(
+                            tool_labels.pick("(无文本变更)", "(No text changes)"),
+                            theme::faint(),
+                        ),
                     ],
                     links: Vec::new(),
                     buttons: Vec::new(),
@@ -355,8 +358,14 @@ pub(super) fn build_tool(
                 let section = FoldSection::ToolDiff(idx);
                 // 大文件 Diff 首次展开采用渐进初窗（48 行起步，点击 +40 / 展开全部按需查看）
                 let cap = limit(section, 48);
-                let (diff_lines, omitted) =
-                    diff::render_lines_meta_with_cap(computed, &td.path, width, true, cap);
+                let (diff_lines, omitted) = diff::render_lines_meta_with_cap_styled(
+                    computed,
+                    &td.path,
+                    width,
+                    true,
+                    cap,
+                    tool_labels,
+                );
                 for dl in diff_lines {
                     out.push(RenderRow {
                         entry_id,
@@ -458,7 +467,10 @@ pub(super) fn build_tool(
                 entry_id,
                 spans: vec![
                     Span::raw(" "),
-                    Span::styled("(无预览内容)", theme::faint()),
+                    Span::styled(
+                        tool_labels.pick("(无预览内容)", "(No preview)"),
+                        theme::faint(),
+                    ),
                 ],
                 links: Vec::new(),
                 buttons: Vec::new(),

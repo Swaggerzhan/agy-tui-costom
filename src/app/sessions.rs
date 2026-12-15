@@ -178,8 +178,14 @@ impl App {
         self.permission = slot.permission;
         self.elicitation = slot.elicitation;
         self.reset_transient_view_state();
-        let kind_label = if is_worker { "Worker" } else { "会话" };
-        self.toast(format!("已切换至{kind_label}：{title}"), false);
+        let msg = if self.tool_labels.is_en() {
+            let kind = if is_worker { "worker" } else { "session" };
+            format!("Switched to {kind}: {title}")
+        } else {
+            let kind_label = if is_worker { "Worker" } else { "会话" };
+            format!("已切换至{kind_label}：{title}")
+        };
+        self.toast(msg, false);
     }
 
     /// 重置前台视图临时交互状态（Markdown 缓存按 entry_id 索引，切换会话必须清空防冲突）。

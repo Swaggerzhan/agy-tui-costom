@@ -25,6 +25,7 @@ fn buffer_to_text(buf: &ratatui::buffer::Buffer, w: u16, h: u16) -> String {
 fn demo_screen_renders_cleanly_at_wide_and_narrow_sizes() {
     theme::init(ThemePreset::MiyuLavender, true);
     let mut app = App::new(None, r"D:\Code\agy-tui".into(), None, true, true);
+    app.tool_labels = crate::ui::rows::ToolLabelStyle::Zh;
     app.auto_follow = false;
     app.scroll = 0;
 
@@ -39,10 +40,13 @@ fn demo_screen_renders_cleanly_at_wide_and_narrow_sizes() {
         assert!(top_view.contains("┌"), "missing boxed table at {w}x{h}");
         if w >= 115 {
             assert!(
-                top_view.contains("上下文") && top_view.contains("最近会话"),
-                "missing sidebar at {w}x{h}"
+                top_view.contains("Usage")
+                    && top_view.contains("5h")
+                    && top_view.contains("7d")
+                    && top_view.contains("最近会话"),
+                "missing sidebar quota usage or sessions at {w}x{h}:\n{top_view}"
             );
-            assert!(top_view.contains("▰"), "missing context bar fill at {w}x{h}");
+            assert!(top_view.contains("▰"), "missing progress bar fill at {w}x{h}");
             assert!(
                 top_view.contains("3分") && !top_view.contains("3分前") && top_view.contains("昨天"),
                 "sidebar recent sessions should show compact relative time at {w}x{h}:\n{top_view}"
@@ -121,10 +125,10 @@ fn demo_screen_renders_cleanly_at_wide_and_narrow_sizes() {
             terminal.draw(|f| app.render(f)).unwrap();
             let bar = app.last_hits.scrollbar;
             let btn = app.last_hits.bottom_button;
-            let ctx = app.last_hits.sidebar.context_area;
+            let ctx = app.last_hits.footer.usage_cell;
             assert!(bar.width > 0 && bar.height > 0, "scrollbar hitbox should exist");
             assert!(btn.width > 0, "bottom button hitbox should exist when scrolled up");
-            assert!(ctx.width > 0 && ctx.height > 0, "context bar hitbox should exist");
+            assert!(ctx.width > 0 && ctx.height > 0, "footer context bar hitbox should exist");
 
             // 1) 点击滚动条中段
             let mid_y = bar.y + bar.height / 2;
@@ -229,8 +233,8 @@ fn demo_screen_renders_cleanly_at_wide_and_narrow_sizes() {
             terminal.draw(|f| app.render(f)).unwrap();
             let diff_view = buffer_to_text(terminal.backend().buffer(), w, h);
             assert!(
-                diff_view.contains("+          onFinish = { 1f },"),
-                "missing rendered sai-style unified diff line after expand:\n{diff_view}"
+                diff_view.contains("│   5 +         onFinish = { 1f },"),
+                "missing rendered side-by-side split diff line after expand:\n{diff_view}"
             );
             app.transcript.toggle_all_details(false);
         }
@@ -264,8 +268,8 @@ fn chat_input_box_grows_dynamically_and_caps_at_max_rows() {
     );
     let rendered = buffer_to_text(terminal.backend().buffer(), 120, 40);
     assert!(
-        rendered.contains("第 12/12 行"),
-        "missing overflow line counter:\n{rendered}"
+        rendered.contains("Line 12/12"),
+        "missing English overflow line counter:\n{rendered}"
     );
 }
 
@@ -304,7 +308,7 @@ fn session_picker_only_shows_current_dir_and_displays_live_running_info() {
             .any(|i| i.label.contains("Android SystemUI")),
         "picker must exclude other-dir sessions"
     );
-    assert!(cur_view.contains("[运行中]"), "should show running badge:\n{cur_view}");
+    assert!(cur_view.contains("[Run]"), "should show English running badge:\n{cur_view}");
     assert!(
         cur_view.contains("▶ cargo test --quiet"),
         "should display live running activity:\n{cur_view}"
@@ -344,16 +348,16 @@ fn busy_bottom_status_renders_sai_companion_and_status_label() {
         "busy bottom pulse line should render sai companion face:\n{view}"
     );
     assert!(
-        view.contains("思考中"),
-        "busy bottom pulse line should reflect active thinking status:\n{view}"
+        view.contains("Thinking"),
+        "busy bottom pulse line should reflect English active thinking status:\n{view}"
     );
     assert!(
         view.contains("3s"),
         "busy bottom pulse line should show calm integer seconds:\n{view}"
     );
     assert!(
-        view.contains("Esc 中断"),
-        "busy bottom pulse line should keep right-aligned Esc hint:\n{view}"
+        view.contains("Esc cancel"),
+        "busy bottom pulse line should keep right-aligned English Esc hint:\n{view}"
     );
     // 验证状态行紧贴输入框上方，且正文底部与底部固定任务栏/状态行之间留有 1 行空白分隔
     let pulse_y = app.last_hits.input_area.y.saturating_sub(1);
@@ -370,7 +374,7 @@ fn busy_bottom_status_renders_sai_companion_and_status_label() {
     let lines: Vec<&str> = view.lines().collect();
     let pulse_row = lines[usize::from(pulse_y)];
     assert!(
-        pulse_row.contains("思考中") && pulse_row.contains("Esc 中断"),
+        pulse_row.contains("Thinking") && pulse_row.contains("Esc cancel"),
         "pulse line should sit directly above input box (row {pulse_y}): {pulse_row:?}"
     );
 }
@@ -546,12 +550,12 @@ fn background_task_badge_appears_after_turn_finishes_and_clears_on_completion() 
 
     let screen_text = buffer_to_text(terminal.backend().buffer(), 140, 40);
     assert!(
-        screen_text.contains("后台任务 1"),
-        "idle pulse line should show running background task badge:\n{screen_text}"
+        screen_text.contains("Background 1"),
+        "idle pulse line should show English running background task badge:\n{screen_text}"
     );
     assert!(
-        screen_text.contains("后台 1"),
-        "footer should show compact background count:\n{screen_text}"
+        screen_text.contains("Bg 1"),
+        "footer should show English compact background count:\n{screen_text}"
     );
     assert_eq!(
         app.last_hits.sidebar.bg_rows.len(),
@@ -606,8 +610,8 @@ fn async_followup_keeps_pulse_animation_and_emits_turn_done_line() {
     terminal.draw(|f| app.render(f)).unwrap();
     let active_view = buffer_to_text(terminal.backend().buffer(), 140, 40);
     assert!(
-        active_view.contains('‿') && active_view.contains("正在生成"),
-        "async follow-up should display bottom pulse animation:\n{active_view}"
+        active_view.contains('‿') && active_view.contains("Generating"),
+        "async follow-up should display English bottom pulse animation:\n{active_view}"
     );
 
     // 2. 收到末尾 usage_update 并静默超时后自动收尾，落盘 ▣ 轮次结束行并退出活跃态
@@ -717,8 +721,8 @@ fn completion_menu_supports_slash_commands_hash_skills_and_at_files() {
     terminal.draw(|f| app.render(f)).unwrap();
     let file_view = buffer_to_text(terminal.backend().buffer(), 120, 36);
     assert!(
-        file_view.contains("工作区文件") && file_view.contains("@main.rs"),
-        "expected @ file completion popup:\n{file_view}"
+        file_view.contains("Workspace Files") && file_view.contains("@main.rs"),
+        "expected English @ file completion popup:\n{file_view}"
     );
     app.handle_key(crossterm::event::KeyEvent::new(
         crossterm::event::KeyCode::Enter,
@@ -804,8 +808,8 @@ fn session_picker_double_ctrl_d_confirms_and_deletes_session() {
     terminal.draw(|f| app.render(f)).unwrap();
     let armed_screen = buffer_to_text(terminal.backend().buffer(), 110, 34);
     assert!(
-        armed_screen.contains("再按 Ctrl+D 确认删除"),
-        "expected delete confirmation prompt on highlighted session:\n{armed_screen}"
+        armed_screen.contains("Press Ctrl+D again to delete"),
+        "expected English delete confirmation prompt on highlighted session:\n{armed_screen}"
     );
 
     // Esc cancels confirmation without dismissing /session
@@ -848,4 +852,96 @@ fn session_picker_double_ctrl_d_confirms_and_deletes_session() {
     assert!(app.connecting);
     assert!(app.deleted_sessions.contains("sess-cur"));
     assert!(!app.parallel_sessions.contains_key("sess-cur"));
+}
+
+#[test]
+fn sidebar_renders_quota_5h_7d_used_bars_and_footer_renders_context_bar() {
+    use crossterm::event::{MouseEvent, MouseEventKind, KeyModifiers};
+
+    theme::init(ThemePreset::MiyuLavender, true);
+    let mut app = App::new(None, "/workspace/demo".into(), None, true, true);
+    app.transcript.context_used = 450_000;
+    app.transcript.context_window = 1_000_000;
+    app.transcript.total_input = 100_000;
+    app.transcript.total_cached_read = 900_000;
+
+    let mut term = Terminal::new(TestBackend::new(140, 36)).unwrap();
+    term.draw(|f| app.render(f)).unwrap();
+    let screen = buffer_to_text(term.backend().buffer(), 140, 36);
+
+    // 1. 侧边栏展示 5h / 7d used% 进度条（不再展示 Todo 与 Context）
+    let q_area = app.last_hits.sidebar.quota_area;
+    assert!(q_area.width > 0 && q_area.height >= 4, "quota area missing: {q_area:?}");
+    assert_eq!(app.last_hits.sidebar.todo_area.height, 0);
+    assert_eq!(app.last_hits.sidebar.context_area.height, 0);
+    assert!(screen.contains("Usage"), "expected sidebar Usage header:\n{screen}");
+    assert!(screen.contains("Gemini") && screen.contains("Claude / GPT"), "expected model groups:\n{screen}");
+    assert!(screen.contains("5h") && screen.contains("13%"), "expected 5h used% (1 - 0.87):\n{screen}");
+    assert!(screen.contains("7d") && screen.contains("15%"), "expected 7d used% (1 - 0.85):\n{screen}");
+    assert!(screen.contains("25%"), "expected Claude/GPT 7d used% (1 - 0.75):\n{screen}");
+
+    // 2. 聊天窗口底栏包含 Context 迷你进度条
+    let footer_row = screen.lines().last().unwrap_or("");
+    assert!(
+        footer_row.contains("▰▰▰▱▱▱ 450k/1M(45.0%,Σ90%)"),
+        "expected context progress bar in chat footer: {footer_row:?}"
+    );
+
+    // 3. 悬停侧边栏 Usage 区块命中 SidebarQuota 并显示刷新提示
+    app.handle_mouse(MouseEvent {
+        kind: MouseEventKind::Moved,
+        column: q_area.x + 1,
+        row: q_area.y,
+        modifiers: KeyModifiers::NONE,
+    });
+    assert_eq!(app.hover, crate::ui::HoverTarget::SidebarQuota);
+    term.draw(|f| app.render(f)).unwrap();
+    let hover_screen = buffer_to_text(term.backend().buffer(), 140, 36);
+    assert!(hover_screen.contains("↻ refresh"), "expected English hover refresh hint:\n{hover_screen}");
+}
+
+#[test]
+fn wide_terminal_expands_chat_pane_past_116_columns() {
+    theme::init(ThemePreset::MiyuLavender, true);
+    let mut app = App::new(None, "/workspace/demo".into(), None, true, true);
+    let mut term = Terminal::new(TestBackend::new(200, 36)).unwrap();
+    term.draw(|f| app.render(f)).unwrap();
+    // 200 total - 36 sidebar = 164 main_area; minus 4 horizontal margin = 160 body width (> old 116 cap)
+    assert_eq!(app.last_hits.body.width, 160);
+    assert_eq!(app.last_hits.input_area.width, 160);
+}
+
+#[test]
+fn ui_chrome_defaults_to_english_and_switches_live_via_tools_command() {
+    theme::init(ThemePreset::MiyuLavender, true);
+    let mut app = App::new(None, "/workspace/demo".into(), None, true, true);
+    assert_eq!(app.tool_labels, crate::ui::rows::ToolLabelStyle::Semantic);
+
+    let mut term = Terminal::new(TestBackend::new(140, 36)).unwrap();
+    term.draw(|f| app.render(f)).unwrap();
+    let en = buffer_to_text(term.backend().buffer(), 140, 36);
+    assert!(
+        en.contains("/ commands · # skills · @ files · Shift+Enter newline · Ctrl+O expand"),
+        "chat input placeholder should default to English:\n{en}"
+    );
+    assert!(en.contains("Sessions"), "sidebar sessions header should default to English:\n{en}");
+
+    // Switch live to Chinese via `/tools zh`
+    app.submit_text("/tools zh".into());
+    term.draw(|f| app.render(f)).unwrap();
+    let zh = buffer_to_text(term.backend().buffer(), 140, 36);
+    assert!(
+        zh.contains("/ 命令 · # Skill · @ 文件 · Shift+Enter 换行 · Ctrl+O 展开细节"),
+        "chat input placeholder should switch to Chinese after /tools zh:\n{zh}"
+    );
+    assert!(zh.contains("最近会话"), "sidebar sessions header should switch to Chinese:\n{zh}");
+
+    // Switch back to English via `/tools en`
+    app.submit_text("/tools en".into());
+    term.draw(|f| app.render(f)).unwrap();
+    let back_en = buffer_to_text(term.backend().buffer(), 140, 36);
+    assert!(
+        back_en.contains("/ commands · # skills · @ files"),
+        "chat input placeholder should switch back to English after /tools en:\n{back_en}"
+    );
 }

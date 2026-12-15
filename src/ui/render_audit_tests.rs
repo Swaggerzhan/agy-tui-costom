@@ -31,6 +31,7 @@ fn buffer_to_text(buf: &ratatui::buffer::Buffer, w: u16, h: u16) -> String {
 fn short_terminal_permission_drawer_renders_without_panic() {
     theme::init(ThemePreset::MiyuLavender, true);
     let mut app = App::new(None, "/tmp/agy-tui".into(), None, true, true);
+    app.tool_labels = crate::ui::rows::ToolLabelStyle::Zh;
     app.connecting = false;
     app.permission = Some((
         PermissionRequest {
@@ -205,7 +206,7 @@ fn sidebar_wheel_scroll_shifts_items_and_hit_coordinates() {
         })
         .collect();
 
-    let mut terminal = Terminal::new(TestBackend::new(130, 26)).unwrap();
+    let mut terminal = Terminal::new(TestBackend::new(130, 22)).unwrap();
     terminal.draw(|f| app.render(f)).unwrap();
 
     let side = app.last_hits.sidebar.area;
@@ -341,10 +342,9 @@ fn thought_and_todos_compact_commands_update_display_and_persist_prefs() {
 
     let mut term = Terminal::new(TestBackend::new(120, 28)).unwrap();
     term.draw(|f| app.render(f)).unwrap();
-    assert!(
-        app.last_hits.sidebar.todo_area.height >= 3,
-        "sidebar Todos must stay multi-line even when left todo bar is collapsed, got {}",
-        app.last_hits.sidebar.todo_area.height
+    assert_eq!(
+        app.last_hits.sidebar.todo_area.height, 0,
+        "sidebar Todos slot is replaced by Quota Usage"
     );
     assert_eq!(
         app.last_hits.todo_bar_toggle.height, 1,
@@ -367,14 +367,14 @@ fn thought_and_todos_compact_commands_update_display_and_persist_prefs() {
         "compact thought mode must collapse thought body to 1 line:\n{collapsed_thought}"
     );
 
-    // 3. 通过 `/todos expand` 展开待办，侧边栏与底栏同步展开
+    // 3. 通过 `/todos expand` 展开待办，底部停靠任务条展开多行
     app.submit_text("/todos expand".into());
     assert!(!app.todos_compact);
     assert!(app.todo_bar_expanded);
     term.draw(|f| app.render(f)).unwrap();
     assert!(
-        app.last_hits.sidebar.todo_area.height >= 3,
-        "expanding Todos should reveal multi-line steps in sidebar"
+        app.last_hits.todo_bar_toggle.height >= 1,
+        "expanding Todos should keep bottom docked todo bar toggleable"
     );
 
     // 4. 校验反序列化旧版 prefs.json 时 todos_compact 默认 true、thought_compact 默认 false
@@ -413,10 +413,10 @@ fn diff_copy_meta_skips_full_line_number_and_marker_gutter() {
             txt.contains("let v105 = 999;")
         })
         .expect("find added line 105");
-    // 1 (left inset) + 3 (line no "105") + 1 (space) + 3 ("+  ") = 8 cols
+    // 1 (left inset) + 3 (line no "105") + 1 (space) + 2 ("- ") = 7 cols
     assert_eq!(
-        added.content_left, 8,
-        "content_left must skip left inset, 3-digit line number, and `+  ` marker"
+        added.content_left, 7,
+        "content_left must skip left inset, 3-digit line number, and split diff marker"
     );
     assert!(!added.decorative);
 }
@@ -460,6 +460,7 @@ fn home_screen_never_truncates_shortcuts_and_supports_clicking_actions_and_sessi
         true,
         false,
     );
+    app.tool_labels = crate::ui::rows::ToolLabelStyle::Zh;
     app.connecting = false;
     app.agent_banner = "Antigravity ACP Server v1.5.17".into();
     app.fallback_model_name = "Gemini 4 Neon".into();
@@ -546,14 +547,16 @@ fn top_right_more_modal_hover_scrollbar_sidebar_i18n_and_partial_read_failure() 
     term.draw(|f| app.render(f)).unwrap();
     let text = buffer_to_text(term.backend().buffer(), 130, 26);
 
-    // 1. 右侧边栏已去除「跳转消息」，顶部紧凑身份区直接展示项目名与路径，且完成英文语义化适配
+    // 1. 右侧边栏已去除「跳转消息」，顶部紧凑身份区直接展示项目名与路径；上下文进度条移至底栏
     assert!(!text.contains("跳转消息"), "sidebar must not show 跳转消息:\n{text}");
     assert!(
         text.contains("agy-tui") && text.contains("/tmp/agy-tui"),
         "sidebar should show compact workspace identity:\n{text}"
     );
-    assert!(text.contains("Context"), "sidebar should show Context:\n{text}");
-    assert!(text.contains("Usage"), "sidebar should show Usage:\n{text}");
+    assert!(
+        text.contains("▰▱▱▱▱▱ 12k/100k(12.0%,Σ33%)"),
+        "chat footer should show context progress bar:\n{text}"
+    );
 
     // 2. 正文右侧滚动条常态隐藏，悬停滚动条列时显示
     let bar_col = app.last_hits.scrollbar_col.expect("scrollbar col exists");

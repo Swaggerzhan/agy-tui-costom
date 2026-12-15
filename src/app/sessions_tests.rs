@@ -61,6 +61,7 @@ fn parallel_sessions_switch_seamlessly_and_distinguish_running_waiting_active_an
         false,
     );
     app.connecting = false;
+    app.tool_labels = crate::ui::rows::ToolLabelStyle::Zh;
     app.transcript.session_id = Some("sess-a".into());
     app.transcript.title = Some("重构路由模块".into());
     app.recent_sessions = vec![

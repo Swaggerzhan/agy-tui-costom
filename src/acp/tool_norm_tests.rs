@@ -233,6 +233,7 @@ fn renders_codex_and_claude_tools_semantically_without_raw_tool_or_fake_shell() 
     }
 
     let mut term = Terminal::new(TestBackend::new(110, 24)).unwrap();
+    app.tool_labels = crate::ui::rows::ToolLabelStyle::Zh;
     term.draw(|f| app.render(f)).unwrap();
     let zh = screen_text(&term);
     assert!(zh.contains("MCP · context7/query-docs · acp"), "zh:\n{zh}");

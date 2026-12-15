@@ -20,18 +20,22 @@ fn format_toast_line(msg: &str, is_err: bool, max_w: u16) -> Line<'static> {
     Line::styled(linebreak::clip(&text, max_w), style)
 }
 
-fn build_bottom_button_span(hovered: bool, include_key: bool) -> (String, Style) {
+fn build_bottom_button_span(
+    hovered: bool,
+    include_key: bool,
+    lang: crate::ui::rows::ToolLabelStyle,
+) -> (String, Style) {
     let transparent = theme::palette().surface == Color::Reset;
     let label = if transparent {
         if include_key {
-            "[ ↓ 回到底部 (End) ]".to_string()
+            lang.pick("[ ↓ 回到底部 (End) ]", "[ ↓ Bottom (End) ]").to_string()
         } else {
-            "[ ↓ 回到底部 ]".to_string()
+            lang.pick("[ ↓ 回到底部 ]", "[ ↓ Bottom ]").to_string()
         }
     } else if include_key {
-        " ↓ 回到底部 (End) ".to_string()
+        lang.pick(" ↓ 回到底部 (End) ", " ↓ Bottom (End) ").to_string()
     } else {
-        " ↓ 回到底部 ".to_string()
+        lang.pick(" ↓ 回到底部 ", " ↓ Bottom ").to_string()
     };
     let style = if hovered {
         theme::picked_bar()
@@ -59,7 +63,9 @@ pub(super) fn draw_pulse_line(
     view: &ViewState<'_>,
     scrolled_up: bool,
 ) -> Rect {
+    let lang = view.tool_labels;
     if view.connecting {
+        let connecting_label = lang.pick("正在连接 ACP 服务…", "Connecting to ACP…");
         let anim_frame = activity::frame_at(view.started_at.elapsed());
         if let Some((msg, true)) = view.toast {
             let max_toast_w = (area.width / 2).max(12).min(area.width);
@@ -69,7 +75,7 @@ pub(super) fn draw_pulse_line(
             if left_w > 0 {
                 frame.render_widget(
                     Paragraph::new(activity::render_status_line_clipped(
-                        "正在连接 ACP 服务…",
+                        connecting_label,
                         "",
                         anim_frame,
                         Some(left_w),
@@ -86,7 +92,7 @@ pub(super) fn draw_pulse_line(
         } else {
             frame.render_widget(
                 Paragraph::new(activity::render_status_line_clipped(
-                    "正在连接 ACP 服务…",
+                    connecting_label,
                     "",
                     anim_frame,
                     Some(area.width),
@@ -135,7 +141,7 @@ pub(super) fn draw_pulse_line(
 
         let btn_hovered = matches!(view.hover, HoverTarget::BottomButton);
         let (right_line, right_w, btn_hit) = if scrolled_up {
-            let (btn, btn_style) = build_bottom_button_span(btn_hovered, false);
+            let (btn, btn_style) = build_bottom_button_span(btn_hovered, false, lang);
             let btn_w = u16::try_from(btn.width()).unwrap_or(0).min(area.width);
             let hit = Rect::new(area.right().saturating_sub(btn_w), area.y, btn_w, 1);
             // 生成+上滚期间若触发 Toast，优先并排展示在按钮左侧避免反馈被吞
@@ -155,7 +161,7 @@ pub(super) fn draw_pulse_line(
                 .right_aligned();
                 (line, rw, hit)
             } else {
-                let esc = "Esc 中断 · ";
+                let esc = lang.pick("Esc 中断 · ", "Esc cancel · ");
                 let rw = u16::try_from(esc.width() + btn.width())
                     .unwrap_or(0)
                     .min(area.width);
@@ -172,7 +178,7 @@ pub(super) fn draw_pulse_line(
             let rw = u16::try_from(line.width()).unwrap_or(0).min(area.width);
             (line, rw, Rect::default())
         } else {
-            let esc = "Esc 中断";
+            let esc = lang.pick("Esc 中断", "Esc cancel");
             let rw = u16::try_from(esc.width()).unwrap_or(0).min(area.width);
             (Line::styled(esc, theme::faint()).right_aligned(), rw, Rect::default())
         };
@@ -201,6 +207,7 @@ pub(super) fn draw_pulse_line(
         let (label, style) = build_bottom_button_span(
             matches!(view.hover, HoverTarget::BottomButton),
             area.width >= 44,
+            lang,
         );
         let btn_w = u16::try_from(label.width()).unwrap_or(0).min(area.width);
         let hint = Line::styled(label, style).right_aligned();

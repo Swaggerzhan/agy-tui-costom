@@ -592,6 +592,7 @@ fn sidebar_pins_blocked_and_errored_workers_and_supports_alt_hotkeys() {
     assert_eq!(ordered[2].current_action.as_deref(), Some("检索依赖图"));
 
     // 渲染侧边栏验证顶部总览锚点与热键提示
+    app.tool_labels = crate::ui::rows::ToolLabelStyle::Zh;
     let backend = TestBackend::new(120, 32);
     let mut terminal = Terminal::new(backend).unwrap();
     terminal.draw(|f| app.render(f)).unwrap();

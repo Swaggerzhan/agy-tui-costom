@@ -327,6 +327,7 @@ mod tests {
     fn consecutive_reads_collapse_into_explore_row_and_expand_on_click() {
         theme::init(ThemePreset::CatppuccinMocha, true);
         let mut app = App::new(None, "/tmp/agy-tui".into(), None, false, false);
+        app.tool_labels = crate::ui::rows::ToolLabelStyle::Zh;
         app.connecting = false;
         app.transcript.push_user("看看几个文件".into(), Vec::new());
 
@@ -446,6 +447,7 @@ mod tests {
         term_image::probe::test_override::set(Some(ImageProtocol::Halfblock));
 
         let mut app = App::new(None, "/tmp/agy-tui".into(), None, false, false);
+        app.tool_labels = crate::ui::rows::ToolLabelStyle::Zh;
         app.connecting = false;
         app.transcript.push_user("读代码和图片".into(), Vec::new());
         app.transcript.upsert_tool(

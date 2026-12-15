@@ -313,7 +313,26 @@ pub fn rewrite_skill_mentions(
     out
 }
 
-/// 构造 `/` 命令菜单候选项（排除已归类到 `#` 的本地已知 Skills）。
+/// 计算 `/` 命令补全匹配优先级：命令名精确匹配(0) > 前缀匹配(1) > 子串匹配(2) > 仅描述匹配(3)。
+fn command_match_rank(name: &str, desc: &str, query_lower: &str) -> Option<u8> {
+    if query_lower.is_empty() {
+        return Some(0);
+    }
+    let lower_name = name.to_ascii_lowercase();
+    if lower_name == query_lower {
+        Some(0)
+    } else if lower_name.starts_with(query_lower) {
+        Some(1)
+    } else if lower_name.contains(query_lower) {
+        Some(2)
+    } else if desc.to_ascii_lowercase().contains(query_lower) {
+        Some(3)
+    } else {
+        None
+    }
+}
+
+/// 构造 `/` 命令菜单候选项（排除已归类到 `#` 的本地已知 Skills，按命令名优先于描述排序）。
 fn build_command_items(
     query: &str,
     local_cmds: &[(&str, &str)],
@@ -325,16 +344,22 @@ fn build_command_items(
         .iter()
         .map(|s| s.name.to_ascii_lowercase())
         .collect();
-    let mut out = Vec::new();
+    let mut ranked: Vec<(u8, usize, CompletionItem)> = Vec::new();
+    let mut order = 0usize;
     for &(name, desc) in local_cmds {
-        if q.is_empty() || name.contains(&q) || desc.to_ascii_lowercase().contains(&q) {
-            out.push(CompletionItem {
-                label: format!("/{name}"),
-                insert_text: format!("/{name} "),
-                description: desc.to_string(),
-                accent_primary: true,
-                command_name: Some(name.to_string()),
-            });
+        if let Some(rank) = command_match_rank(name, desc, &q) {
+            ranked.push((
+                rank,
+                order,
+                CompletionItem {
+                    label: format!("/{name}"),
+                    insert_text: format!("/{name} "),
+                    description: desc.to_string(),
+                    accent_primary: true,
+                    command_name: Some(name.to_string()),
+                },
+            ));
+            order += 1;
         }
     }
     for cmd in remote_cmds {
@@ -344,20 +369,25 @@ fn build_command_items(
         if skill_names.contains(&cmd.name.to_ascii_lowercase()) {
             continue;
         }
-        if q.is_empty()
-            || cmd.name.to_ascii_lowercase().contains(&q)
-            || cmd.description.to_ascii_lowercase().contains(&q)
-        {
-            out.push(CompletionItem {
-                label: format!("/{}", cmd.name),
-                insert_text: format!("/{} ", cmd.name),
-                description: cmd.description.clone(),
-                accent_primary: false,
-                command_name: Some(cmd.name.clone()),
-            });
+        if let Some(rank) = command_match_rank(&cmd.name, &cmd.description, &q) {
+            ranked.push((
+                rank,
+                order,
+                CompletionItem {
+                    label: format!("/{}", cmd.name),
+                    insert_text: format!("/{} ", cmd.name),
+                    description: cmd.description.clone(),
+                    accent_primary: false,
+                    command_name: Some(cmd.name.clone()),
+                },
+            ));
+            order += 1;
         }
     }
-    out
+    if !q.is_empty() {
+        ranked.sort_by_key(|(rank, idx, _)| (*rank, *idx));
+    }
+    ranked.into_iter().map(|(_, _, item)| item).collect()
 }
 
 /// 构造 `#` Skills 搜索候选项，按模糊匹配度排序。
@@ -558,5 +588,25 @@ mod tests {
         let hits = build_file_items("sbar", &files);
         assert_eq!(hits[0].insert_text, "@src/ui/sidebar.rs ");
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn command_completion_prioritizes_name_prefix_over_description_match() {
+        let local_cmds = [
+            ("thought", "配置思考展示形态 (compact 单行收起 / preview 3行预览)"),
+            ("todos", "切换待办 Todos 默认单行收起或展开 (compact / expand / toggle)"),
+        ];
+        let remote_cmds = vec![SlashCommandInfo {
+            name: "compact".into(),
+            description: "Compact conversation context".into(),
+        }];
+
+        let hits = build_command_items("comp", &local_cmds, &remote_cmds, &[]);
+        assert_eq!(hits[0].label, "/compact");
+        assert_eq!(hits[1].label, "/thought");
+        assert_eq!(hits[2].label, "/todos");
+
+        let exact = build_command_items("compact", &local_cmds, &remote_cmds, &[]);
+        assert_eq!(exact[0].label, "/compact");
     }
 }

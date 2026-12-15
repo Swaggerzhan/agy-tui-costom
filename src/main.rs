@@ -16,6 +16,7 @@ mod linebreak;
 mod markdown;
 mod paste;
 mod paths;
+mod quota;
 mod rich_media;
 mod sanitize;
 mod subagent;
@@ -51,6 +52,7 @@ use tokio::sync::mpsc;
 
 use crate::acp::{AcpClient, AcpEvent};
 use crate::app::{App, UserPrefs};
+use crate::quota::{QuotaEvent, QuotaRefreshReason};
 use crate::ui::rows::ToolLabelStyle;
 use crate::wechat::{WechatEvent, cli::WechatCliArgs};
 use crate::worker::{WorkerControlCall, cli::WorkerCliArgs, server::WorkerControlServer};
@@ -154,6 +156,7 @@ async fn main() -> Result<()> {
     let local_agy = !cli.demo && args.first().is_some_and(|arg| arg == "acp")
         && std::path::Path::new(&program).file_name().and_then(|name| name.to_str())
             .is_some_and(|name| name.eq_ignore_ascii_case("agy") || name.eq_ignore_ascii_case("agy.exe"));
+    let quota_program = program.clone();
     let client = if cli.demo {
         None
     } else {
@@ -189,6 +192,12 @@ async fn main() -> Result<()> {
     app.apply_display_prefs(prefs.thought_compact, prefs.todos_compact);
     app.preferred_thought_level = prefs.thought_level.clone();
     if local_agy && let Some(root) = paths::agy_brain_dir() { app.subagents.enable_local(root); }
+
+    let (quota_tx, mut quota_rx) = mpsc::unbounded_channel::<QuotaEvent>();
+    if local_agy {
+        app.quota.enable(quota_program, quota_tx);
+        app.quota.maybe_refresh(QuotaRefreshReason::Startup);
+    }
 
     // 2. 按配置异步启动微信接入守护（不阻塞终端初始化与首帧渲染）
     let (wechat_tx, mut wechat_rx) = mpsc::unbounded_channel::<WechatEvent>();
@@ -228,6 +237,7 @@ async fn main() -> Result<()> {
         &mut wechat_rx,
         &mut worker_call_rx,
         &mut worker_event_rx,
+        &mut quota_rx,
         initial_events,
     )
     .await;
@@ -440,6 +450,7 @@ async fn run_loop(
     wechat_rx: &mut mpsc::UnboundedReceiver<WechatEvent>,
     worker_call_rx: &mut mpsc::UnboundedReceiver<WorkerControlCall>,
     worker_event_rx: &mut mpsc::UnboundedReceiver<(u64, AcpEvent)>,
+    quota_rx: &mut mpsc::UnboundedReceiver<QuotaEvent>,
     initial_events: Vec<Event>,
 ) -> Result<()> {
     let mut term_input = TerminalInputReader::spawn();
@@ -509,6 +520,10 @@ async fn run_loop(
         }
         while let Ok((bid, ev)) = worker_event_rx.try_recv() {
             app.handle_worker_acp_event(bid, ev);
+            dirty = true;
+        }
+        while let Ok(ev) = quota_rx.try_recv() {
+            app.handle_quota_event(ev);
             dirty = true;
         }
 
@@ -626,6 +641,15 @@ async fn run_loop(
                     dirty = true;
                     while let Ok((nbid, next_ev)) = worker_event_rx.try_recv() {
                         app.handle_worker_acp_event(nbid, next_ev);
+                    }
+                }
+            }
+            maybe_quota = quota_rx.recv() => {
+                if let Some(ev) = maybe_quota {
+                    app.handle_quota_event(ev);
+                    dirty = true;
+                    while let Ok(next_ev) = quota_rx.try_recv() {
+                        app.handle_quota_event(next_ev);
                     }
                 }
             }

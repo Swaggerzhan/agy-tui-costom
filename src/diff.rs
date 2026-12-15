@@ -1,8 +1,8 @@
-//! 高质量 TUI Diff 视图引擎（参考 `jswysnemc/sai` 的 `render/edit_diff/` 与 `diff_cell.rs`）：
-//! - 按文件后缀自动进行代码语法高亮（行号与 `+/-` 标记保持中性/增删语义色，不被高亮为数字字面量）
+//! 高质量 TUI 左右分栏 Diff 视图引擎（Side-by-Side Split Diff）：
+//! - 左栏旧代码（`-` 柔和红底）│ 右栏新代码（`+` 柔和绿底），中间 `│` 严格对齐不漂移
+//! - 左右两栏各自独立维护代码语法高亮器，跨增删块的多行注释/字符串互不污染
 //! - 连续删除块与新增块按行配对，计算词边界对齐的行内精细差异强调背景（intraline emphasis）
-//! - 增删行整行铺设柔和底色并保留对称左右边距；长行折行续行精准对齐到代码正文列且背景连贯无缺口
-//! - 短 diff 默认完整呈现，超长 diff 自动按首 8 行 + 省略提示 + 尾 8 行折叠，点击或 `Ctrl+O` 展开全文
+//! - 任一侧超宽自动折行且左右同步对齐行高；短 diff 完整呈现，超长 diff 首 8 + 省略 + 尾 8 折叠
 
 use std::ops::Range;
 use std::path::Path;
@@ -33,9 +33,19 @@ const MAX_INTRALINE_BYTES: usize = 2048;
 #[derive(Debug, Clone)]
 pub enum DiffRowKind {
     HunkSep,
-    Context { line_no: usize, text: String },
-    Removed { line_no: usize, text: String },
-    Added { line_no: usize, text: String },
+    Context {
+        old_line_no: usize,
+        new_line_no: usize,
+        text: String,
+    },
+    Removed {
+        line_no: usize,
+        text: String,
+    },
+    Added {
+        line_no: usize,
+        text: String,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -50,7 +60,7 @@ impl ComputedDiff {
     /// 是否超过默认首尾折叠阈值。
     #[allow(dead_code)]
     pub fn is_foldable(&self) -> bool {
-        self.rows.len() > DIFF_FOLD_HEAD_LINES + DIFF_FOLD_TAIL_LINES
+        build_split_rows(&self.rows).len() > DIFF_FOLD_HEAD_LINES + DIFF_FOLD_TAIL_LINES
     }
 }
 
@@ -60,7 +70,23 @@ struct IntralinePair {
     new: Range<usize>,
 }
 
-/// 基于旧文本与新文本计算带 3 行上下文分组的 Unified Diff。
+#[derive(Debug, Clone, Copy)]
+enum SplitCell {
+    Context { line_no: usize, row_idx: usize },
+    Removed { line_no: usize, row_idx: usize },
+    Added { line_no: usize, row_idx: usize },
+}
+
+#[derive(Debug, Clone, Copy)]
+enum SplitRow {
+    HunkSep,
+    Pair {
+        left: Option<SplitCell>,
+        right: Option<SplitCell>,
+    },
+}
+
+/// 基于旧文本与新文本计算带 3 行上下文分组的 Diff 行序列（上下文保留旧/新双侧行号）。
 pub fn compute(old_text: &str, new_text: &str) -> ComputedDiff {
     // 统一规范 \r\n / \r\r\n / \r，避免跨平台换行造成假 diff 或控制符漏入终端
     let old_norm = crate::sanitize::normalize_line_endings(old_text);
@@ -82,12 +108,14 @@ pub fn compute(old_text: &str, new_text: &str) -> ComputedDiff {
                 let text = change.value().trim_end_matches('\n').to_string();
                 match change.tag() {
                     ChangeTag::Equal => {
-                        let no = change
-                            .new_index()
-                            .or_else(|| change.old_index())
-                            .map_or(1, |i| i + 1);
-                        max_line_no = max_line_no.max(no);
-                        rows.push(DiffRowKind::Context { line_no: no, text });
+                        let old_no = change.old_index().map_or(1, |i| i + 1);
+                        let new_no = change.new_index().map_or(1, |i| i + 1);
+                        max_line_no = max_line_no.max(old_no).max(new_no);
+                        rows.push(DiffRowKind::Context {
+                            old_line_no: old_no,
+                            new_line_no: new_no,
+                            text,
+                        });
                     }
                     ChangeTag::Delete => {
                         removed += 1;
@@ -114,16 +142,7 @@ pub fn compute(old_text: &str, new_text: &str) -> ComputedDiff {
     }
 }
 
-/// 将计算好的 diff 渲染为 `sai` 风格带语法高亮 + 行内差异强调 + 首尾折叠的 `Span` 行。
-///
-/// 参数:
-/// - `diff`: 已计算的统一差分结果
-/// - `path`: 文件路径（用于推导语法高亮语言）
-/// - `width`: 可用终端列宽
-/// - `expanded`: 是否处于展开态
-///
-/// 返回:
-/// - `(渲染行列表, 展开态因保护上限额外省略的视觉行数)`
+/// 将计算好的 diff 渲染为左右双栏带语法高亮 + 行内差异强调 + 首尾折叠的 `Span` 行。
 #[cfg(test)]
 pub fn render_lines(
     diff: &ComputedDiff,
@@ -134,16 +153,7 @@ pub fn render_lines(
     render_lines_with_cap(diff, path, width, expanded, DIFF_EXPANDED_MAX_VISUAL_LINES)
 }
 
-/// 按自定义展开行数上限渲染 Diff（供折叠条渐进展开 10 行或全部展开使用）。
-///
-/// 参数:
-/// - `diff`: 已计算的统一差分结果
-/// - `path`: 文件路径
-/// - `width`: 可用终端列宽
-/// - `expanded`: 是否处于展开态
-/// - `expanded_visual_cap`: 展开态最大可见视觉行数上限
-///
-/// 单条 Diff 视觉渲染行及其划词复制元信息（精确跳过行号与 `+/-` 装饰槽，保留软折行拼接）。
+/// 单条 Diff 视觉渲染行及其划词复制元信息。
 #[derive(Debug, Clone)]
 pub struct DiffRenderLine {
     pub spans: Vec<Span<'static>>,
@@ -161,11 +171,12 @@ pub fn render_lines_with_cap(
     expanded: bool,
     expanded_visual_cap: usize,
 ) -> (Vec<Vec<Span<'static>>>, usize) {
-    let (lines, omitted) = render_lines_meta_with_cap(diff, path, width, expanded, expanded_visual_cap);
+    let (lines, omitted) =
+        render_lines_meta_with_cap(diff, path, width, expanded, expanded_visual_cap);
     (lines.into_iter().map(|l| l.spans).collect(), omitted)
 }
 
-/// 将已计算好的 `ComputedDiff` 渲染为带精确复制元信息的视觉行列表。
+/// 将已计算好的 `ComputedDiff` 渲染为左右分栏（左旧右新）带语法高亮与行内强调的视觉行列表。
 ///
 /// 参数:
 /// - `diff`: 预计算差异结构
@@ -183,19 +194,39 @@ pub fn render_lines_meta_with_cap(
     expanded: bool,
     expanded_visual_cap: usize,
 ) -> (Vec<DiffRenderLine>, usize) {
+    render_lines_meta_with_cap_styled(
+        diff,
+        path,
+        width,
+        expanded,
+        expanded_visual_cap,
+        crate::ui::rows::ToolLabelStyle::default(),
+    )
+}
+
+pub fn render_lines_meta_with_cap_styled(
+    diff: &ComputedDiff,
+    path: &str,
+    width: u16,
+    expanded: bool,
+    expanded_visual_cap: usize,
+    lang_style: crate::ui::rows::ToolLabelStyle,
+) -> (Vec<DiffRenderLine>, usize) {
     let p = theme::palette();
-    // 对齐 `sai`：行号列至少 3 字符宽，右侧留 1 列对称内收
     let num_w = diff.max_line_no.to_string().len().max(3);
-    // 左内收 1 列 + 行号 num_w + 1 空格 + 符号 1 列 + 2 空格间隔 + 右内收 1 列
+    // 布局：[1 列左内收] [左栏 left_pane_w] [" │ " 3 列] [右栏 right_pane_w] [1 列右内收]
     let left_inset = 1usize;
     let right_inset = 1usize;
-    let gutter_prefix_w = num_w + 1 + 3; // "{no:>num_w$} " + "+  "
-    let content_left_col = u16::try_from(left_inset + gutter_prefix_w).unwrap_or(u16::MAX);
-    let content_w = usize::from(width)
-        .saturating_sub(left_inset + gutter_prefix_w + right_inset)
-        .max(8);
+    let sep_w = 3usize;
+    let gutter_w = num_w + 3; // "{no:>num_w$} " + "- " / "+ " / "  "
+    let content_left_col = u16::try_from(left_inset + gutter_w).unwrap_or(u16::MAX);
+    let panes_total = usize::from(width)
+        .saturating_sub(left_inset + sep_w + right_inset)
+        .max((gutter_w + 4) * 2);
+    let left_pane_w = panes_total / 2;
+    let right_pane_w = panes_total - left_pane_w;
 
-    // 1. 先在全部原始行上计算相邻 Delete/Add 块的行内精细差异（Tab 展开后再算，保证字符索引严格对齐）
+    // 1. 展开 Tab 与控制字符，再在相邻 Delete/Add 块上计算行内精细差异
     let expanded_texts: Vec<String> = diff
         .rows
         .iter()
@@ -207,14 +238,16 @@ pub fn render_lines_meta_with_cap(
         })
         .collect();
     let emphases = compute_block_emphases(&diff.rows, &expanded_texts);
+    let split_rows = build_split_rows(&diff.rows);
 
     // 2. 决定保留哪些行（短 diff 完整呈现；超长未展开时首 8 + 省略提示 + 尾 8）
-    let total_rows = diff.rows.len();
+    let total_rows = split_rows.len();
     let keep = DIFF_FOLD_HEAD_LINES + DIFF_FOLD_TAIL_LINES;
     let fold_middle = !expanded && total_rows > keep;
 
     let lang = language_from_path(Path::new(path)).and_then(find_language);
-    let mut highlighter = Highlighter::new(lang);
+    let mut left_hl = Highlighter::new(lang);
+    let mut right_hl = Highlighter::new(lang);
 
     let mut out: Vec<DiffRenderLine> = Vec::new();
     let mut visual_emitted = 0usize;
@@ -238,8 +271,9 @@ pub fn render_lines_meta_with_cap(
             .collect()
     };
 
-    let emit_row_index = |idx: usize,
-                          hl: &mut Highlighter,
+    let emit_split_row = |srow: SplitRow,
+                          l_hl: &mut Highlighter,
+                          r_hl: &mut Highlighter,
                           out: &mut Vec<DiffRenderLine>,
                           visual_emitted: &mut usize,
                           overflow_omitted: &mut usize| {
@@ -247,13 +281,26 @@ pub fn render_lines_meta_with_cap(
             *overflow_omitted += 1;
             return;
         }
-        match &diff.rows[idx] {
-            DiffRowKind::HunkSep => {
+        match srow {
+            SplitRow::HunkSep => {
                 *visual_emitted += 1;
                 if *visual_emitted <= visual_cap {
-                    let sep = format!(" {:>num_w$} ···", "");
+                    let sep_label = format!("{:>num_w$} ···", "");
+                    let l_pad = left_pane_w.saturating_sub(sep_label.width());
+                    let r_pad = right_pane_w.saturating_sub(sep_label.width());
                     out.push(DiffRenderLine {
-                        spans: vec![Span::styled(sep, theme::faint())],
+                        spans: vec![
+                            Span::raw(" "),
+                            Span::styled(
+                                format!("{sep_label}{}", " ".repeat(l_pad)),
+                                theme::faint(),
+                            ),
+                            Span::styled(" │ ", theme::faint()),
+                            Span::styled(
+                                format!("{sep_label}{}", " ".repeat(r_pad)),
+                                theme::faint(),
+                            ),
+                        ],
                         content_left: content_left_col,
                         decorative: true,
                         join_previous: false,
@@ -262,79 +309,118 @@ pub fn render_lines_meta_with_cap(
                     *overflow_omitted += 1;
                 }
             }
-            DiffRowKind::Context { line_no, .. } => {
-                let pieces = hl.line(&expanded_texts[idx]);
-                emit_highlighted_diff_row(
-                    *line_no,
-                    "   ",
-                    &pieces,
-                    None,
-                    None,
-                    theme::faint(),
-                    theme::faint(),
-                    num_w,
-                    content_left_col,
-                    content_w,
-                    visual_cap,
-                    visual_emitted,
-                    overflow_omitted,
-                    out,
-                );
-            }
-            DiffRowKind::Removed { line_no, .. } => {
-                let pieces = lift_comment(hl.line(&expanded_texts[idx]));
-                let bg = p.diff_removed_bg;
-                let emp = emphases[idx]
-                    .as_ref()
-                    .map(|r| (r.clone(), p.diff_removed_emphasis_bg));
-                emit_highlighted_diff_row(
-                    *line_no,
-                    "-  ",
-                    &pieces,
-                    Some(bg),
-                    emp,
-                    Style::new().fg(p.diff_gutter_fg).bg(bg),
-                    Style::new().fg(p.removed).bg(bg),
-                    num_w,
-                    content_left_col,
-                    content_w,
-                    visual_cap,
-                    visual_emitted,
-                    overflow_omitted,
-                    out,
-                );
-            }
-            DiffRowKind::Added { line_no, .. } => {
-                let pieces = lift_comment(hl.line(&expanded_texts[idx]));
-                let bg = p.diff_added_bg;
-                let emp = emphases[idx]
-                    .as_ref()
-                    .map(|r| (r.clone(), p.diff_added_emphasis_bg));
-                emit_highlighted_diff_row(
-                    *line_no,
-                    "+  ",
-                    &pieces,
-                    Some(bg),
-                    emp,
-                    Style::new().fg(p.diff_gutter_fg).bg(bg),
-                    Style::new().fg(p.added).bg(bg),
-                    num_w,
-                    content_left_col,
-                    content_w,
-                    visual_cap,
-                    visual_emitted,
-                    overflow_omitted,
-                    out,
-                );
+            SplitRow::Pair { left, right } => {
+                let left_lines = match left {
+                    None => Vec::new(),
+                    Some(SplitCell::Context { line_no, row_idx }) => {
+                        let pieces = l_hl.line(&expanded_texts[row_idx]);
+                        render_pane_cell(
+                            line_no,
+                            "  ",
+                            &pieces,
+                            None,
+                            None,
+                            theme::faint(),
+                            theme::faint(),
+                            num_w,
+                            left_pane_w,
+                        )
+                    }
+                    Some(SplitCell::Removed { line_no, row_idx }) => {
+                        let pieces = lift_comment(l_hl.line(&expanded_texts[row_idx]));
+                        let bg = p.diff_removed_bg;
+                        let emp = emphases[row_idx]
+                            .as_ref()
+                            .map(|r| (r.clone(), p.diff_removed_emphasis_bg));
+                        render_pane_cell(
+                            line_no,
+                            "- ",
+                            &pieces,
+                            Some(bg),
+                            emp,
+                            Style::new().fg(p.diff_gutter_fg).bg(bg),
+                            Style::new().fg(p.removed).bg(bg),
+                            num_w,
+                            left_pane_w,
+                        )
+                    }
+                    Some(SplitCell::Added { .. }) => Vec::new(),
+                };
+
+                let right_lines = match right {
+                    None => Vec::new(),
+                    Some(SplitCell::Context { line_no, row_idx }) => {
+                        let pieces = r_hl.line(&expanded_texts[row_idx]);
+                        render_pane_cell(
+                            line_no,
+                            "  ",
+                            &pieces,
+                            None,
+                            None,
+                            theme::faint(),
+                            theme::faint(),
+                            num_w,
+                            right_pane_w,
+                        )
+                    }
+                    Some(SplitCell::Added { line_no, row_idx }) => {
+                        let pieces = lift_comment(r_hl.line(&expanded_texts[row_idx]));
+                        let bg = p.diff_added_bg;
+                        let emp = emphases[row_idx]
+                            .as_ref()
+                            .map(|r| (r.clone(), p.diff_added_emphasis_bg));
+                        render_pane_cell(
+                            line_no,
+                            "+ ",
+                            &pieces,
+                            Some(bg),
+                            emp,
+                            Style::new().fg(p.diff_gutter_fg).bg(bg),
+                            Style::new().fg(p.added).bg(bg),
+                            num_w,
+                            right_pane_w,
+                        )
+                    }
+                    Some(SplitCell::Removed { .. }) => Vec::new(),
+                };
+
+                let row_h = left_lines.len().max(right_lines.len()).max(1);
+                for wrap_idx in 0..row_h {
+                    *visual_emitted += 1;
+                    if *visual_emitted > visual_cap {
+                        *overflow_omitted += 1;
+                        continue;
+                    }
+                    let mut spans = Vec::new();
+                    spans.push(Span::raw(" "));
+                    if let Some(l_spans) = left_lines.get(wrap_idx) {
+                        spans.extend(l_spans.iter().cloned());
+                    } else {
+                        spans.push(Span::raw(" ".repeat(left_pane_w)));
+                    }
+                    spans.push(Span::styled(" │ ", theme::faint()));
+                    if let Some(r_spans) = right_lines.get(wrap_idx) {
+                        spans.extend(r_spans.iter().cloned());
+                    } else {
+                        spans.push(Span::raw(" ".repeat(right_pane_w)));
+                    }
+                    out.push(DiffRenderLine {
+                        spans,
+                        content_left: content_left_col,
+                        decorative: false,
+                        join_previous: wrap_idx > 0,
+                    });
+                }
             }
         }
     };
 
     if fold_middle {
-        for idx in 0..DIFF_FOLD_HEAD_LINES {
-            emit_row_index(
-                idx,
-                &mut highlighter,
+        for &srow in &split_rows[..DIFF_FOLD_HEAD_LINES] {
+            emit_split_row(
+                srow,
+                &mut left_hl,
+                &mut right_hl,
                 &mut out,
                 &mut visual_emitted,
                 &mut overflow_omitted,
@@ -342,34 +428,39 @@ pub fn render_lines_meta_with_cap(
         }
         let omitted_rows = total_rows - keep;
         let pad = " ".repeat(left_inset + num_w + 1);
+        let fold_msg = if lang_style.is_en() {
+            format!("⋮ {omitted_rows} diff lines hidden (click or Ctrl+O to expand)")
+        } else {
+            format!("⋮ 已省略 {omitted_rows} 行 diff（点击或 Ctrl+O 展开）")
+        };
         out.push(DiffRenderLine {
             spans: vec![
                 Span::raw(pad),
-                Span::styled(
-                    format!("⋮ 已省略 {omitted_rows} 行 diff（点击或 Ctrl+O 展开）"),
-                    theme::thought(),
-                ),
+                Span::styled(fold_msg, theme::thought()),
             ],
             content_left: content_left_col,
             decorative: true,
             join_previous: false,
         });
-        // 跳过折叠段后重置语法高亮状态，避免多行注释跨省略段污染尾部
-        let mut tail_hl = Highlighter::new(lang);
-        for idx in (total_rows - DIFF_FOLD_TAIL_LINES)..total_rows {
-            emit_row_index(
-                idx,
-                &mut tail_hl,
+        // 跳过折叠段后重置双侧语法高亮状态，避免多行注释跨省略段污染尾部
+        let mut tail_l_hl = Highlighter::new(lang);
+        let mut tail_r_hl = Highlighter::new(lang);
+        for &srow in &split_rows[(total_rows - DIFF_FOLD_TAIL_LINES)..] {
+            emit_split_row(
+                srow,
+                &mut tail_l_hl,
+                &mut tail_r_hl,
                 &mut out,
                 &mut visual_emitted,
                 &mut overflow_omitted,
             );
         }
     } else {
-        for idx in 0..total_rows {
-            emit_row_index(
-                idx,
-                &mut highlighter,
+        for &srow in &split_rows {
+            emit_split_row(
+                srow,
+                &mut left_hl,
+                &mut right_hl,
                 &mut out,
                 &mut visual_emitted,
                 &mut overflow_omitted,
@@ -380,8 +471,82 @@ pub fn render_lines_meta_with_cap(
     (out, overflow_omitted)
 }
 
+/// 将线性 `DiffRowKind` 列表配对成左右分栏 `SplitRow`：
+/// 连续删除块与紧随新增块按行序左右配对，较短一侧补 `None` 空槽。
+fn build_split_rows(rows: &[DiffRowKind]) -> Vec<SplitRow> {
+    let mut out = Vec::with_capacity(rows.len());
+    let mut i = 0usize;
+    while i < rows.len() {
+        match &rows[i] {
+            DiffRowKind::HunkSep => {
+                out.push(SplitRow::HunkSep);
+                i += 1;
+            }
+            DiffRowKind::Context {
+                old_line_no,
+                new_line_no,
+                ..
+            } => {
+                out.push(SplitRow::Pair {
+                    left: Some(SplitCell::Context {
+                        line_no: *old_line_no,
+                        row_idx: i,
+                    }),
+                    right: Some(SplitCell::Context {
+                        line_no: *new_line_no,
+                        row_idx: i,
+                    }),
+                });
+                i += 1;
+            }
+            DiffRowKind::Removed { .. } => {
+                let del_start = i;
+                while i < rows.len() && matches!(rows[i], DiffRowKind::Removed { .. }) {
+                    i += 1;
+                }
+                let add_start = i;
+                while i < rows.len() && matches!(rows[i], DiffRowKind::Added { .. }) {
+                    i += 1;
+                }
+                let n_del = add_start - del_start;
+                let n_add = i - add_start;
+                let block_len = n_del.max(n_add);
+                for k in 0..block_len {
+                    let left = (k < n_del).then(|| match rows[del_start + k] {
+                        DiffRowKind::Removed { line_no, .. } => SplitCell::Removed {
+                            line_no,
+                            row_idx: del_start + k,
+                        },
+                        _ => unreachable!(),
+                    });
+                    let right = (k < n_add).then(|| match rows[add_start + k] {
+                        DiffRowKind::Added { line_no, .. } => SplitCell::Added {
+                            line_no,
+                            row_idx: add_start + k,
+                        },
+                        _ => unreachable!(),
+                    });
+                    out.push(SplitRow::Pair { left, right });
+                }
+            }
+            DiffRowKind::Added { line_no, .. } => {
+                out.push(SplitRow::Pair {
+                    left: None,
+                    right: Some(SplitCell::Added {
+                        line_no: *line_no,
+                        row_idx: i,
+                    }),
+                });
+                i += 1;
+            }
+        }
+    }
+    out
+}
+
+/// 将单侧（左旧或右新）的一行代码按 `pane_w` 折行并渲染为等宽视觉行（每行严格占 `pane_w` 列）。
 #[allow(clippy::too_many_arguments)]
-fn emit_highlighted_diff_row(
+fn render_pane_cell(
     line_no: usize,
     marker: &str,
     pieces: &[crate::markdown::inline::Piece],
@@ -390,14 +555,11 @@ fn emit_highlighted_diff_row(
     gutter_style: Style,
     marker_style: Style,
     num_w: usize,
-    content_left: u16,
-    content_w: usize,
-    visual_cap: usize,
-    visual_emitted: &mut usize,
-    overflow_omitted: &mut usize,
-    out: &mut Vec<DiffRenderLine>,
-) {
-    // 1. 拆为字素级带样式单元，将行底色与行内强调底色叠加到语法高亮前景之上
+    pane_w: usize,
+) -> Vec<Vec<Span<'static>>> {
+    let gutter_w = num_w + 3; // "{line_no:>num_w$} " + marker(2)
+    let content_w = pane_w.saturating_sub(gutter_w).max(1);
+
     let mut cell_strs: Vec<String> = Vec::new();
     let mut cell_styles: Vec<Style> = Vec::new();
     let mut char_idx = 0usize;
@@ -424,66 +586,56 @@ fn emit_highlighted_diff_row(
 
     let str_refs: Vec<&str> = cell_strs.iter().map(String::as_str).collect();
     let ranges = linebreak::lines(&str_refs, content_w);
+    let pad_style = row_bg.map_or_else(Style::new, |bg| Style::new().bg(bg));
 
+    let mut visual_lines = Vec::with_capacity(ranges.len());
     for (wrap_idx, range) in ranges.into_iter().enumerate() {
-        *visual_emitted += 1;
-        if *visual_emitted > visual_cap {
-            *overflow_omitted += 1;
-            continue;
-        }
-
         let mut spans = Vec::new();
-        // 左侧 1 列中性内收（对齐 `sai` 的矩形色块边距）
-        spans.push(Span::raw(" "));
-
         if wrap_idx == 0 {
             spans.push(Span::styled(format!("{line_no:>num_w$} "), gutter_style));
             spans.push(Span::styled(marker.to_string(), marker_style));
         } else {
-            // 续行精准缩进到代码正文起始列，增删行继续铺满整行底色，不留左侧缺口
-            let cont_style = row_bg.map_or_else(Style::new, |bg| Style::new().bg(bg));
-            spans.push(Span::styled(" ".repeat(num_w + 4), cont_style));
+            spans.push(Span::styled(" ".repeat(gutter_w), pad_style));
         }
 
-        // 合并相邻同样式字素为连续 Span，减少 ratatui 绘制开销
+        // 合并相邻同样式字素并严格限制在 content_w 内，确保中间 `│` 分隔符绝不偏移
         let mut used_w = 0usize;
         let mut run_text = String::new();
         let mut run_style: Option<Style> = None;
         for i in range {
             let g = &cell_strs[i];
+            let gw = g.width();
+            if used_w + gw > content_w {
+                break;
+            }
             let st = cell_styles[i];
-            used_w += g.width();
+            used_w += gw;
             if run_style == Some(st) {
                 run_text.push_str(g);
             } else {
                 if let Some(prev_st) = run_style.take()
-                    && !run_text.is_empty() {
-                        spans.push(Span::styled(std::mem::take(&mut run_text), prev_st));
-                    }
+                    && !run_text.is_empty()
+                {
+                    spans.push(Span::styled(std::mem::take(&mut run_text), prev_st));
+                }
                 run_text.push_str(g);
                 run_style = Some(st);
             }
         }
         if let Some(prev_st) = run_style
-            && !run_text.is_empty() {
-                spans.push(Span::styled(run_text, prev_st));
-            }
-
-        // 增删行右侧补齐底色至块右边界，形成规整矩形高亮条
-        if let Some(bg) = row_bg {
-            let pad = content_w.saturating_sub(used_w);
-            if pad > 0 {
-                spans.push(Span::styled(" ".repeat(pad), Style::new().bg(bg)));
-            }
+            && !run_text.is_empty()
+        {
+            spans.push(Span::styled(run_text, prev_st));
         }
 
-        out.push(DiffRenderLine {
-            spans,
-            content_left,
-            decorative: false,
-            join_previous: wrap_idx > 0,
-        });
+        let pad = pane_w.saturating_sub(gutter_w + used_w);
+        if pad > 0 {
+            spans.push(Span::styled(" ".repeat(pad), pad_style));
+        }
+        visual_lines.push(spans);
     }
+
+    visual_lines
 }
 
 /// 收集连续删除块与紧随新增块，按行序配对计算行内变化字符区间。
@@ -620,31 +772,54 @@ pub fn language_from_path(path: &Path) -> Option<&str> {
 
 #[cfg(test)]
 mod tests {
+    use unicode_width::UnicodeWidthStr;
+
     use super::{compute, intraline_pair, render_lines};
     use crate::theme::{self, ThemePreset};
 
     #[test]
-    fn computes_hunks_and_counts_accurately() {
+    fn renders_side_by_side_split_diff_with_aligned_center_divider() {
         theme::init(ThemePreset::MiyuLavender, true);
         let old = "a\nb\nc\nd\ne\nf\ng\nh\ni\nj\n";
         let new = "a\nB\nc\nd\ne\nf\ng\nh\ni\nJ\nK\n";
         let d = compute(old, new);
         assert_eq!(d.removed, 2);
         assert_eq!(d.added, 3);
-        let (lines, omitted) = render_lines(&d, "sample.rs", 80, true);
+        let (lines, omitted) = render_lines(&d, "sample.rs", 100, true);
         assert_eq!(omitted, 0);
-        let joined: String = lines
+
+        let rendered: Vec<String> = lines
             .iter()
             .map(|row| row.iter().map(|s| s.content.as_ref()).collect::<String>())
-            .collect::<Vec<_>>()
-            .join("\n");
-        assert!(joined.contains("-  b"), "missing removed line:\n{joined}");
-        assert!(joined.contains("+  B"), "missing added line:\n{joined}");
-        assert!(joined.contains("+  K"), "missing added K line:\n{joined}");
+            .collect();
+        let joined = rendered.join("\n");
+
+        // 同行左右并排展示旧行 `- b` 与新行 `+ B`，中间由 `│` 分隔
+        let paired_b = rendered
+            .iter()
+            .find(|l| l.contains("- b") && l.contains("+ B"))
+            .expect("old `- b` and new `+ B` should appear side-by-side on the same row");
+        assert!(paired_b.contains(" │ "), "missing center divider: {paired_b:?}");
+
+        // 新增多余行 `+ K` 仅出现在右栏，左栏留空
+        let extra_k = rendered
+            .iter()
+            .find(|l| l.contains("+ K"))
+            .expect("extra added line `+ K` missing");
+        let (left_half, right_half) = extra_k.split_once(" │ ").expect("split by divider");
+        assert!(left_half.trim().is_empty(), "left pane should be empty for pure add: {left_half:?}");
+        assert!(right_half.contains("+ K"), "right pane should contain `+ K`: {right_half:?}");
+
+        // 所有非折叠行的 `│` 列位置必须完全对齐
+        let sep_cols: std::collections::HashSet<usize> = rendered
+            .iter()
+            .filter_map(|l| l.find(" │ ").map(|idx| l[..idx].width()))
+            .collect();
+        assert_eq!(sep_cols.len(), 1, "center divider column misaligned:\n{joined}");
     }
 
     #[test]
-    fn intraline_highlights_only_changed_word_and_applies_emphasis_bg() {
+    fn intraline_highlights_only_changed_word_and_applies_emphasis_bg_on_both_sides() {
         theme::init(ThemePreset::MiyuNight, true);
         let pair = intraline_pair("let total = old_value + 1;", "let total = new_value + 1;")
             .expect("should produce intraline pair");
@@ -662,18 +837,30 @@ mod tests {
         assert_eq!(new_seg, "new_value");
 
         let d = compute("let total = old_value + 1;\n", "let total = new_value + 1;\n");
-        let (lines, _) = render_lines(&d, "main.rs", 80, true);
-        // 无论并发测试切到哪套主题，行内变化词都应与同行未变部分拥有不同的强调背景色
-        let removed_bgs: std::collections::HashSet<_> = lines[0]
+        let (lines, _) = render_lines(&d, "main.rs", 120, true);
+        assert_eq!(lines.len(), 1, "single replaced line should render as 1 side-by-side row");
+
+        // 拆分左右栏 Span，验证左右两侧均存在普通底色 + 行内强调底色两种背景
+        let sep_pos = lines[0]
+            .iter()
+            .position(|s| s.content.as_ref() == " │ ")
+            .expect("center divider span");
+        let removed_bgs: std::collections::HashSet<_> = lines[0][..sep_pos]
             .iter()
             .filter_map(|s| s.style.bg)
             .collect();
-        let added_bgs: std::collections::HashSet<_> = lines[1]
+        let added_bgs: std::collections::HashSet<_> = lines[0][sep_pos + 1..]
             .iter()
             .filter_map(|s| s.style.bg)
             .collect();
-        assert!(removed_bgs.len() >= 2, "expected distinct removed intraline emphasis bg: {removed_bgs:?}");
-        assert!(added_bgs.len() >= 2, "expected distinct added intraline emphasis bg: {added_bgs:?}");
+        assert!(
+            removed_bgs.len() >= 2,
+            "expected distinct removed intraline emphasis bg: {removed_bgs:?}"
+        );
+        assert!(
+            added_bgs.len() >= 2,
+            "expected distinct added intraline emphasis bg: {added_bgs:?}"
+        );
     }
 
     #[test]
@@ -684,16 +871,19 @@ mod tests {
         let d = compute(&old, &new);
         assert!(d.is_foldable());
 
-        let (folded, _) = render_lines(&d, "big.rs", 80, false);
+        let (folded, _) = render_lines(&d, "big.rs", 100, false);
         let folded_txt: String = folded
             .iter()
             .map(|r| r.iter().map(|s| s.content.as_ref()).collect::<String>())
             .collect::<Vec<_>>()
             .join("\n");
-        assert!(folded_txt.contains("已省略"), "expected fold notice:\n{folded_txt}");
+        assert!(
+            folded_txt.contains("diff lines hidden") || folded_txt.contains("已省略"),
+            "expected fold notice:\n{folded_txt}"
+        );
         assert!(folded_txt.contains("Ctrl+O"));
 
-        let (expanded, _) = render_lines(&d, "big.rs", 80, true);
+        let (expanded, _) = render_lines(&d, "big.rs", 100, true);
         assert!(expanded.len() > folded.len());
     }
 }

@@ -15,6 +15,52 @@ impl App {
         self.transcript.total_output = 2_400;
         self.transcript.total_cached_read = 11_200;
         self.tier = Some("Google AI Ultra".into());
+        let now_unix = chrono::Utc::now().timestamp();
+        self.quota.snapshot = Some(crate::quota::QuotaSnapshot {
+            fetched_at_unix: now_unix,
+            groups: vec![
+                crate::quota::QuotaGroup {
+                    name: "Gemini Models".into(),
+                    buckets: vec![
+                        crate::quota::QuotaBucket {
+                            id: "gemini-5h".into(),
+                            window: "5h".into(),
+                            remaining_fraction: 0.87,
+                            reset_time: Some(
+                                (chrono::Utc::now() + chrono::Duration::minutes(90)).to_rfc3339(),
+                            ),
+                        },
+                        crate::quota::QuotaBucket {
+                            id: "gemini-weekly".into(),
+                            window: "weekly".into(),
+                            remaining_fraction: 0.85,
+                            reset_time: Some(
+                                (chrono::Utc::now() + chrono::Duration::hours(140)).to_rfc3339(),
+                            ),
+                        },
+                    ],
+                },
+                crate::quota::QuotaGroup {
+                    name: "Claude and GPT models".into(),
+                    buckets: vec![
+                        crate::quota::QuotaBucket {
+                            id: "3p-5h".into(),
+                            window: "5h".into(),
+                            remaining_fraction: 1.0,
+                            reset_time: None,
+                        },
+                        crate::quota::QuotaBucket {
+                            id: "3p-weekly".into(),
+                            window: "weekly".into(),
+                            remaining_fraction: 0.75,
+                            reset_time: Some(
+                                (chrono::Utc::now() + chrono::Duration::hours(141)).to_rfc3339(),
+                            ),
+                        },
+                    ],
+                },
+            ],
+        });
 
         let now = chrono::Local::now();
         self.recent_sessions = vec![

@@ -34,6 +34,7 @@ pub fn draw_completion_menu(
     menu: &CompletionMenu,
     selected: usize,
     hover: &HoverTarget,
+    lang: crate::ui::rows::ToolLabelStyle,
 ) -> CompletionHits {
     let suggestions = &menu.items;
     if suggestions.is_empty() || input_frame.y < 3 {
@@ -54,9 +55,26 @@ pub fn draw_completion_menu(
     };
 
     let (title, accept_label) = match menu.kind {
-        CompletionKind::Command => (format!(" 命令 ({}) ", suggestions.len()), "Enter 执行"),
-        CompletionKind::Skill => (format!(" Skills ({}) ", suggestions.len()), "Enter 插入"),
-        CompletionKind::File => (format!(" 工作区文件 ({}) ", suggestions.len()), "Enter 插入"),
+        CompletionKind::Command => (
+            format!(
+                " {} ({}) ",
+                lang.pick("命令", "Commands"),
+                suggestions.len()
+            ),
+            lang.pick("Enter 执行", "Enter run"),
+        ),
+        CompletionKind::Skill => (
+            format!(" Skills ({}) ", suggestions.len()),
+            lang.pick("Enter 插入", "Enter insert"),
+        ),
+        CompletionKind::File => (
+            format!(
+                " {} ({}) ",
+                lang.pick("工作区文件", "Workspace Files"),
+                suggestions.len()
+            ),
+            lang.pick("Enter 插入", "Enter insert"),
+        ),
     };
     let narrow_hdr = usize::from(area.width) < title.width() + 34;
     let hint_segs: &[(&str, Option<OverlayFooterAction>)] = if narrow_hdr {
@@ -67,10 +85,10 @@ pub fn draw_completion_menu(
         ]
     } else {
         &[
-            ("↑↓/点击 选择 · ", None),
+            (lang.pick("↑↓/点击 选择 · ", "↑↓/Click select · "), None),
             (accept_label, Some(OverlayFooterAction::AcceptCompletion)),
             (" · ", None),
-            ("Esc 关闭", Some(OverlayFooterAction::Close)),
+            (lang.pick("Esc 关闭", "Esc close"), Some(OverlayFooterAction::Close)),
         ]
     };
     let (hint_line, footer_actions) = build_right_hint_line(area, area.y, hint_segs, hover);
@@ -171,6 +189,7 @@ pub fn draw_permission_drawer(
     req: &PermissionRequest,
     selected: usize,
     hover: &HoverTarget,
+    lang: crate::ui::rows::ToolLabelStyle,
 ) -> PermissionHits {
     let mut hits = PermissionHits {
         area,
@@ -184,10 +203,16 @@ pub fn draw_permission_drawer(
         area,
         bottom_y,
         &[
-            ("↑↓/点击 选择 · ", None),
-            ("Enter 确认", Some(OverlayFooterAction::Confirm)),
+            (lang.pick("↑↓/点击 选择 · ", "↑↓/Click select · "), None),
+            (
+                lang.pick("Enter 确认", "Enter confirm"),
+                Some(OverlayFooterAction::Confirm),
+            ),
             (" · ", None),
-            ("Esc 拒绝", Some(OverlayFooterAction::Close)),
+            (
+                lang.pick("Esc 拒绝", "Esc reject"),
+                Some(OverlayFooterAction::Close),
+            ),
         ],
         hover,
     );
@@ -197,7 +222,7 @@ pub fn draw_permission_drawer(
         .border_type(BorderType::Rounded)
         .border_style(theme::warn())
         .title_top(Line::styled(
-            " △ 权限确认 ",
+            lang.pick(" △ 权限确认 ", " △ Permission "),
             theme::warn().add_modifier(ratatui::style::Modifier::BOLD),
         ))
         .title_bottom(hint_line)
@@ -216,7 +241,7 @@ pub fn draw_permission_drawer(
 
     let mut lines = Vec::new();
     lines.push(Line::from(vec![
-        Span::styled("工具: ", theme::dim()),
+        Span::styled(lang.pick("工具: ", "Tool: "), theme::dim()),
         Span::styled(
             linebreak::clip(&req.title, inner.width.saturating_sub(6)),
             theme::accent_bold(),

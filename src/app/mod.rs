@@ -145,17 +145,18 @@ impl UserPrefs {
     }
 }
 
-const LOCAL_COMMANDS: &[(&str, &str)] = &[
+const LOCAL_COMMANDS_ZH: &[(&str, &str)] = &[
     ("model", "切换模型"),
     ("effort", "切换思考等级 (low/medium/high/xhigh)"),
     ("mode", "切换执行模式 (default/accept-edits/plan)"),
+    ("usage", "立即刷新 5h / 7d 账号配额用量"),
     ("queue", "切换排队等待 / 即时插话模式或管理待发队列"),
     ("session", "浏览并恢复历史会话"),
     ("new", "开启新会话"),
     ("clear", "清空并开启新会话"),
     ("image", "粘贴剪贴板图片或附加本地图片路径 (/image [路径])"),
     ("theme", "切换配色主题（支持 /theme reload | export [名] | dir）"),
-    ("tools", "切换工具描述风格 (zh 中文 / en 语义英文如 Ran·Read·Edited)"),
+    ("tools", "切换界面与工具语言风格 (en 英文 / zh 中文)"),
     ("thought", "配置思考展示形态 (compact 单行收起 / preview 3行预览 / expanded 展开)"),
     ("todos", "切换待办 Todos 默认单行收起或展开 (compact / expand / toggle)"),
     ("wechat", "配置微信接入（扫码登录 / 开关守护 / 查看状态）"),
@@ -167,6 +168,38 @@ const LOCAL_COMMANDS: &[(&str, &str)] = &[
     ("help", "查看快捷键与命令帮助"),
     ("quit", "退出 agy-tui"),
 ];
+
+const LOCAL_COMMANDS_EN: &[(&str, &str)] = &[
+    ("model", "Switch model"),
+    ("effort", "Switch reasoning effort (low/medium/high/xhigh)"),
+    ("mode", "Switch execution mode (default/accept-edits/plan)"),
+    ("usage", "Refresh 5h / 7d account quota usage now"),
+    ("queue", "Switch queue / steer mode or manage queued messages"),
+    ("session", "Browse, switch, or delete sessions"),
+    ("new", "Start a new session"),
+    ("clear", "Clear and start a new session"),
+    ("image", "Paste clipboard image or attach file (/image [path])"),
+    ("theme", "Switch color theme (/theme reload | export [name] | dir)"),
+    ("tools", "Switch UI & tool label language (en / zh)"),
+    ("thought", "Configure thought display (compact / preview / expanded)"),
+    ("todos", "Toggle default Todos display (compact / expand / toggle)"),
+    ("wechat", "Configure WeChat bridge (login / toggle / status)"),
+    ("bg", "Toggle theme background fill / transparent terminal"),
+    ("sidebar", "Toggle right sidebar (Ctrl+B)"),
+    ("todo", "Toggle docked Todos bar (Ctrl+T, alias /todos)"),
+    ("copy", "Copy assistant reply (/copy [n|all]) or drag-select"),
+    ("mouse", "Toggle mouse capture (off for native terminal selection)"),
+    ("help", "Show keybindings and command help"),
+    ("quit", "Quit agy-tui"),
+];
+
+pub(super) fn local_commands(style: ToolLabelStyle) -> &'static [(&'static str, &'static str)] {
+    if style.is_en() {
+        LOCAL_COMMANDS_EN
+    } else {
+        LOCAL_COMMANDS_ZH
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct PendingImage {
@@ -201,6 +234,7 @@ pub struct App {
     pub pending_resume: Option<String>,
     pub background: BackgroundTracker,
     pub subagents: crate::subagent::Tracker,
+    pub quota: crate::quota::QuotaTracker,
     pub todo_call_ids: HashSet<String>,
     pub todo_bar_expanded: bool,
     /// 思考块默认是否收起为单行（持久化偏好）
@@ -281,7 +315,7 @@ impl App {
             fallback_model_name: if demo {
                 "Gemini 4 Neon".into()
             } else {
-                "连接中…".into()
+                String::new()
             },
             tier: None,
             available_commands: Vec::new(),
@@ -291,6 +325,7 @@ impl App {
             pending_resume,
             background: BackgroundTracker::default(),
             subagents: Default::default(),
+            quota: crate::quota::QuotaTracker::new(),
             todo_call_ids: HashSet::new(),
             todo_bar_expanded: false,
             thought_compact: false,
@@ -344,6 +379,10 @@ impl App {
         app
     }
 
+    pub(super) fn tr<'a>(&self, zh: &'a str, en: &'a str) -> &'a str {
+        self.tool_labels.pick(zh, en)
+    }
+
     pub fn toast(&mut self, msg: impl Into<String>, is_error: bool) {
         self.toast = Some((msg.into(), is_error, Instant::now()));
     }
@@ -357,6 +396,31 @@ impl App {
             || (!self.connecting && self.subagents.watching())
             || self.has_running_parallel_session()
             || self.workers.has_pending_orchestration()
+            || self.quota.refreshing
+    }
+
+    pub fn handle_quota_event(&mut self, ev: crate::quota::QuotaEvent) {
+        self.quota.handle_event(ev);
+    }
+
+    pub(super) fn refresh_quota_manual(&mut self) {
+        if !self.quota.is_enabled() {
+            self.toast(
+                self.tr(
+                    "当前 ACP 后端不支持自动配额查询",
+                    "Quota polling is not supported for this ACP backend",
+                ),
+                true,
+            );
+            return;
+        }
+        if self.quota.refreshing {
+            self.toast(self.tr("正在刷新配额用量…", "Refreshing quota usage…"), false);
+            return;
+        }
+        if self.quota.maybe_refresh(crate::quota::QuotaRefreshReason::Manual) {
+            self.toast(self.tr("正在刷新配额用量…", "Refreshing quota usage…"), false);
+        }
     }
 
     /// 判断当前是否处于生成动效活跃态（包含前台回合与后台任务唤醒后的异步续答）。
@@ -413,6 +477,9 @@ impl App {
         if let Some(w_delay) = self.next_worker_timer_delay() {
             consider(w_delay);
         }
+        if let Some(q_delay) = self.quota.next_refresh_delay() {
+            consider(q_delay);
+        }
         min_delay
     }
 
@@ -424,6 +491,9 @@ impl App {
         let mut changed = !self.connecting && self.subagents.poll(self.transcript.session_id.as_deref());
         changed |= self.tick_parallel_session_timers();
         changed |= self.tick_worker_timers();
+        if self.quota.maybe_refresh(crate::quota::QuotaRefreshReason::Periodic) {
+            changed = true;
+        }
         // 1. 清理超时 3 秒的 Toast，确保清除后空闲循环零空转
         if self
             .toast
@@ -495,6 +565,7 @@ impl App {
         let label = self.turn_done_model_label();
         self.transcript.finish_turn(&label, "end_turn", None);
         self.notify_wechat_turn_finished();
+        self.quota.maybe_refresh(crate::quota::QuotaRefreshReason::TurnFinished);
         self.sync_wechat_state();
         self.flush_next_queued_message();
     }
@@ -525,7 +596,11 @@ impl App {
                 return opt.current_value.clone();
             }
         }
-        self.fallback_model_name.clone()
+        if self.fallback_model_name.is_empty() {
+            self.tr("连接中…", "Connecting…").to_string()
+        } else {
+            self.fallback_model_name.clone()
+        }
     }
 
     pub fn effort_label(&self) -> String {
@@ -577,7 +652,7 @@ impl App {
             &self.cwd,
             &full,
             &before,
-            LOCAL_COMMANDS,
+            local_commands(self.tool_labels),
             &self.available_commands,
         )
     }
@@ -656,6 +731,7 @@ impl App {
             toast,
             background_tasks: &background_tasks,
             subagents: &self.subagents.agents,
+            quota: &self.quota,
             recent_sessions: &self.recent_sessions,
             sidebar_workers: &sidebar_workers,
             sidebar_sessions: &sidebar_sessions,

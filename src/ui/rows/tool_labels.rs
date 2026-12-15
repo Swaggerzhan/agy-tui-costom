@@ -4,28 +4,41 @@
 
 use serde::{Deserialize, Serialize};
 
-/// 工具调用标题栏的语言与语义风格。
+/// 工具调用与界面语言风格（默认英文 `en`，支持 `/tools zh` 与 `/tools en` 实时切换）。
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum ToolLabelStyle {
-    /// 传统中文简短标签（执行 / 读取 / 编辑 / 搜索 / 探索）
-    #[default]
+    /// 中文界面与简短工具标签（执行 / 读取 / 编辑 / 搜索 / 探索）
     #[serde(alias = "cn", alias = "chinese")]
     Zh,
-    /// 语义英文动词标签（按进行中/已完成区分 Running/Ran、Reading/Read、Editing/Edited、Exploring/Explored）
+    /// 英文界面与语义动词工具标签（默认：Running/Ran、Reading/Read、Editing/Edited 等）
+    #[default]
     #[serde(rename = "en", alias = "semantic", alias = "english")]
     Semantic,
 }
 
 impl ToolLabelStyle {
+    /// 当前是否处于英文界面模式。
+    pub const fn is_en(self) -> bool {
+        matches!(self, Self::Semantic)
+    }
+
+    /// 按当前语言风格在中文与英文静态文案间选择。
+    pub const fn pick<'a>(self, zh: &'a str, en: &'a str) -> &'a str {
+        match self {
+            Self::Zh => zh,
+            Self::Semantic => en,
+        }
+    }
+
     /// 返回用于在选择器与提示中展示的完整名称。
     ///
     /// 返回:
-    /// - 当前风格的中文展示名称与标识
+    /// - 当前风格的展示名称与标识
     pub const fn label(self) -> &'static str {
         match self {
-            Self::Zh => "中文标签 (zh)",
-            Self::Semantic => "语义英文 (en)",
+            Self::Zh => "中文 (zh)",
+            Self::Semantic => "English (en)",
         }
     }
 
@@ -519,7 +532,7 @@ mod tests {
 
     #[test]
     fn parses_and_serializes_tool_label_styles() {
-        assert_eq!(ToolLabelStyle::default(), ToolLabelStyle::Zh);
+        assert_eq!(ToolLabelStyle::default(), ToolLabelStyle::Semantic);
         assert_eq!(ToolLabelStyle::parse("zh"), Some(ToolLabelStyle::Zh));
         assert_eq!(ToolLabelStyle::parse("中文"), Some(ToolLabelStyle::Zh));
         assert_eq!(ToolLabelStyle::parse("en"), Some(ToolLabelStyle::Semantic));
@@ -615,21 +628,22 @@ mod tests {
 
         let mut term = Terminal::new(TestBackend::new(120, 32)).unwrap();
 
-        // 1. 中文风格下应显示「思考中」「待办」（Todos 默认单行收起）
+        // 1. 切换为中文风格后应显示「思考中」「待办」（Todos 默认单行收起）
+        app.submit_text("/tools zh".into());
         term.draw(|f| app.render(f)).unwrap();
         let zh = screen_text(&term);
         assert!(zh.contains("思考中"), "expected zh thought/pulse:\n{zh}");
         assert!(zh.contains("待办 · 1/2"), "expected zh timeline todos card:\n{zh}");
-        assert!(zh.lines().any(|l| l.contains("待办") && l.trim_end().ends_with("1/2")), "expected zh sidebar todos:\n{zh}");
+        assert!(zh.contains("待办 1/2"), "expected zh bottom todo bar:\n{zh}");
 
-        // 2. 切换 /tools en 后，思考块、底部流光动效、时间线待办卡与侧边栏同步切换为英文 Todos
+        // 2. 切换 /tools en 后，思考块、底部流光动效与时间线/底栏待办同步切换为英文 Todos
         app.submit_text("/tools en".into());
         term.draw(|f| app.render(f)).unwrap();
         let en = screen_text(&term);
         assert!(en.contains("Thinking"), "expected en Thinking thought & pulse:\n{en}");
         assert!(!en.contains("思考中"), "unexpected zh 思考中 in en mode:\n{en}");
         assert!(en.contains("Todos · 1/2"), "expected en timeline todos card:\n{en}");
-        assert!(en.lines().any(|l| l.contains("Todos") && l.trim_end().ends_with("1/2")), "expected en sidebar todos:\n{en}");
+        assert!(en.contains("Todos 1/2"), "expected en bottom todo bar:\n{en}");
         assert!(!en.contains("待办"), "unexpected zh 待办 in en mode:\n{en}");
 
         // 2.5 手动展开底栏 Todos（Ctrl+T / /todos expand）后应显示底部 Todos 条与英文切换提示
@@ -714,15 +728,7 @@ mod tests {
 
         let mut term = Terminal::new(TestBackend::new(90, 26)).unwrap();
 
-        // 2. 默认中文风格渲染
-        term.draw(|f| app.render(f)).unwrap();
-        let zh = screen_text(&term);
-        assert!(zh.contains("探索 a.rs b.rs ▸"), "expected zh explore group:\n{zh}");
-        assert!(zh.contains("执行 · $ cargo test"), "expected zh execute row:\n{zh}");
-        assert!(zh.contains("编辑 · src/a.rs"), "expected zh edit row:\n{zh}");
-
-        // 3. 通过 /tools en 实时切换为语义英文风格
-        app.submit_text("/tools en".into());
+        // 2. 默认英文风格渲染，切换 /tools zh 后应实时切为中文
         assert_eq!(app.tool_labels, ToolLabelStyle::Semantic);
         term.draw(|f| app.render(f)).unwrap();
         let en = screen_text(&term);
@@ -730,19 +736,28 @@ mod tests {
         assert!(en.contains("Ran · $ cargo test"), "expected en ran row:\n{en}");
         assert!(en.contains("Edited · src/a.rs"), "expected en edited row:\n{en}");
 
-        // 4. 通过无参 /tools 打开选择器并回车切回中文
+        // 3. 通过 /tools zh 实时切换为中文风格
+        app.submit_text("/tools zh".into());
+        assert_eq!(app.tool_labels, ToolLabelStyle::Zh);
+        term.draw(|f| app.render(f)).unwrap();
+        let zh = screen_text(&term);
+        assert!(zh.contains("探索 a.rs b.rs ▸"), "expected zh explore group:\n{zh}");
+        assert!(zh.contains("执行 · $ cargo test"), "expected zh execute row:\n{zh}");
+        assert!(zh.contains("编辑 · src/a.rs"), "expected zh edit row:\n{zh}");
+
+        // 4. 通过无参 /tools 打开选择器并回车切回英文
         app.submit_text("/tools".into());
         assert!(app.picker.as_ref().is_some_and(|p| p.kind == PickerKind::ToolLabels));
         app.handle_key(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE));
         app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
         assert!(app.picker.is_none());
-        assert_eq!(app.tool_labels, ToolLabelStyle::Zh);
+        assert_eq!(app.tool_labels, ToolLabelStyle::Semantic);
 
-        // 5. 旧版缺少 tool_labels 字段的 prefs.json 反序列化应平滑回退默认值 Zh
+        // 5. 旧版缺少 tool_labels 字段的 prefs.json 反序列化平滑回退默认值 Semantic (en)
         let legacy: UserPrefs = serde_json::from_str(r#"{"theme":"nord"}"#).unwrap();
-        assert_eq!(legacy.tool_labels, ToolLabelStyle::Zh);
-        let semantic: UserPrefs =
-            serde_json::from_str(r#"{"theme":"nord","tool_labels":"en"}"#).unwrap();
-        assert_eq!(semantic.tool_labels, ToolLabelStyle::Semantic);
+        assert_eq!(legacy.tool_labels, ToolLabelStyle::Semantic);
+        let zh_pref: UserPrefs =
+            serde_json::from_str(r#"{"theme":"nord","tool_labels":"zh"}"#).unwrap();
+        assert_eq!(zh_pref.tool_labels, ToolLabelStyle::Zh);
     }
 }

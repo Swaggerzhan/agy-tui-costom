@@ -442,7 +442,10 @@ pub(super) fn push_tool_image_rows(
         } else {
             out.push(RenderRow {
                 entry_id,
-                spans: vec![Span::styled("  (图片预览不可用)", theme::faint())],
+                spans: vec![Span::styled(
+                    tool_labels.pick("  (图片预览不可用)", "  (Image preview unavailable)"),
+                    theme::faint(),
+                )],
                 links: Vec::new(),
                 buttons: Vec::new(),
                 action: RowAction::Toggle,
@@ -501,6 +504,7 @@ mod tests {
         let path_str = tmp.to_string_lossy().into_owned();
 
         let mut app = App::new(None, "/tmp/agy-tui".into(), None, false, false);
+        app.tool_labels = crate::ui::rows::ToolLabelStyle::Zh;
         app.connecting = false;
         app.transcript.push_user("看看这张截图".into(), Vec::new());
         let tid = app.transcript.upsert_tool(

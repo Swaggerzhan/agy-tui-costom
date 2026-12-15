@@ -13,7 +13,7 @@ use crate::linebreak;
 use crate::theme;
 use crate::transcript::short_id;
 
-use super::format::{format_compact_time, same_directory, shorten_path_left};
+use super::format::{format_compact_time_styled, same_directory, shorten_path_left};
 use super::input_box::{InputBoxLayout, InputBoxStatus, draw_input_box, image_strip_height};
 use super::{
     FrameHits, HOME_INPUT_MAX_ROWS, HoverTarget, OverlayHits, ViewState, activity, elicitation,
@@ -69,12 +69,12 @@ pub(super) fn draw(frame: &mut Frame, full: Rect, view: &ViewState<'_>) -> Frame
     let box_h = inner_rows + 2;
 
     // 1. 预先计算快捷提示行数、抽屉实际高度与最近会话预览行数，保持垂直重心稳定且 Toast 不抖动
-    let shortcut_chips = build_shortcut_chips();
+    let shortcut_chips = build_shortcut_chips(view.tool_labels);
     let shortcut_rows = pack_shortcut_rows(&shortcut_chips, usize::from(inner_w));
     let hint_rows_h = shortcut_rows.len().clamp(1, 3) as u16;
 
     let (recent_title, recent_list, scoped_total) =
-        select_home_sessions(view.recent_sessions, view.cwd);
+        select_home_sessions(view.recent_sessions, view.cwd, view.tool_labels);
     let header_h: u16 = if full.height >= 14 { 3 } else { 2 };
     let active_center_h = if let Some((req, _)) = view.permission {
         let max_dh = full.height.saturating_sub(header_h + 2).min(14).max(1);
@@ -123,6 +123,7 @@ pub(super) fn draw(frame: &mut Frame, full: Rect, view: &ViewState<'_>) -> Frame
             req,
             sel,
             view.hover,
+            view.tool_labels,
         );
         (InputBoxLayout::default(), box_y.saturating_add(dh))
     } else if let Some(el) = view.elicitation {
@@ -134,6 +135,7 @@ pub(super) fn draw(frame: &mut Frame, full: Rect, view: &ViewState<'_>) -> Frame
             el,
             view.hover,
             mask.allow_cursor,
+            view.tool_labels,
         );
         (InputBoxLayout::default(), box_y.saturating_add(dh))
     } else {
@@ -150,6 +152,7 @@ pub(super) fn draw(frame: &mut Frame, full: Rect, view: &ViewState<'_>) -> Frame
                 queued_count: view.queued_count,
                 queued_head_preview: view.queued_head_preview,
                 busy: view.busy,
+                tool_labels: view.tool_labels,
             },
         );
         (layout, box_area.bottom())
@@ -202,6 +205,7 @@ pub(super) fn draw(frame: &mut Frame, full: Rect, view: &ViewState<'_>) -> Frame
             &recent_list,
             scoped_total,
             view.recent_sessions.len(),
+            view.tool_labels,
             view.hover,
             &mut home_hits,
         );
@@ -219,10 +223,12 @@ pub(super) fn draw(frame: &mut Frame, full: Rect, view: &ViewState<'_>) -> Frame
             menu,
             view.completion_selected,
             view.hover,
+            view.tool_labels,
         );
     }
     if let Some(picker) = view.picker {
-        overlay_hits.picker = overlay::draw_picker(frame, full, picker, view.hover, view.tick);
+        overlay_hits.picker =
+            overlay::draw_picker(frame, full, picker, view.hover, view.tick, view.tool_labels);
     }
 
     // 若补全菜单覆盖了输入框缩略图区域，剔除被遮挡的原生放置防止穿透浮层
@@ -271,7 +277,7 @@ fn draw_header(frame: &mut Frame, area: Rect, view: &ViewState<'_>) {
         if right_room >= 8 {
             let anim_frame = activity::frame_at(view.started_at.elapsed());
             let status_line = activity::render_status_line_clipped(
-                "正在连接 ACP 服务…",
+                view.tool_labels.pick("正在连接 ACP 服务…", "Connecting to ACP…"),
                 "",
                 anim_frame,
                 Some(right_room as u16),
@@ -299,9 +305,9 @@ fn draw_header(frame: &mut Frame, area: Rect, view: &ViewState<'_>) {
             .unwrap_or_else(|| {
                 let preset = theme::current_theme_id();
                 if theme::paint_bg() {
-                    format!("主题 {preset}")
+                    format!("{} {preset}", view.tool_labels.pick("主题", "Theme"))
                 } else {
-                    format!("透明 · {preset}")
+                    format!("{} · {preset}", view.tool_labels.pick("透明", "Transparent"))
                 }
             });
         let right_w = right_meta.width();
@@ -326,7 +332,7 @@ fn draw_header(frame: &mut Frame, area: Rect, view: &ViewState<'_>) {
         let collapsed = crate::paths::collapse_home_dir(view.cwd);
         let short_cwd = shorten_path_left(&collapsed, path_room.max(6) as u16);
         let mut left_spans = vec![
-            Span::styled("目录 ", theme::faint()),
+            Span::styled(view.tool_labels.pick("目录 ", "Dir "), theme::faint()),
             Span::styled(short_cwd, theme::md_url()),
         ];
         if show_branch
@@ -382,17 +388,25 @@ fn draw_meta_row(frame: &mut Frame, area: Rect, view: &ViewState<'_>, hits: &mut
     push_chip(view.mode_label, theme::faint(), HomeAction::Mode);
 
     if view.queued_mode == QueuedMode::SendImmediately {
-        push_chip(view.queued_mode.short_label(), theme::warn(), HomeAction::Queue);
+        push_chip(
+            view.queued_mode.short_label_styled(view.tool_labels),
+            theme::warn(),
+            HomeAction::Queue,
+        );
     }
 
     frame.render_widget(Paragraph::new(Line::from(spans)), area);
 
     let left_used = usize::from(cursor_x.saturating_sub(area.x));
     let avail = usize::from(area.width).saturating_sub(left_used + 2);
-    let right_hint = if avail >= "Enter 发送 · Shift+Enter 换行".width() {
-        Some("Enter 发送 · Shift+Enter 换行")
-    } else if avail >= "Enter 发送".width() {
-        Some("Enter 发送")
+    let long_hint = view
+        .tool_labels
+        .pick("Enter 发送 · Shift+Enter 换行", "Enter send · Shift+Enter newline");
+    let short_hint = view.tool_labels.pick("Enter 发送", "Enter send");
+    let right_hint = if avail >= long_hint.width() {
+        Some(long_hint)
+    } else if avail >= short_hint.width() {
+        Some(short_hint)
     } else {
         None
     };
@@ -418,31 +432,31 @@ impl ShortcutChip {
     }
 }
 
-fn build_shortcut_chips() -> [ShortcutChip; 5] {
+fn build_shortcut_chips(lang: crate::ui::rows::ToolLabelStyle) -> [ShortcutChip; 5] {
     [
         ShortcutChip {
             key: "/session",
-            label: "恢复会话",
+            label: lang.pick("恢复会话", "Sessions"),
             action: HomeAction::Resume,
         },
         ShortcutChip {
             key: "/theme",
-            label: "主题",
+            label: lang.pick("主题", "Theme"),
             action: HomeAction::Theme,
         },
         ShortcutChip {
             key: "/todos",
-            label: "待办",
+            label: lang.pick("待办", "Todos"),
             action: HomeAction::Todos,
         },
         ShortcutChip {
             key: "/thought",
-            label: "思考",
+            label: lang.pick("思考", "Thought"),
             action: HomeAction::Thought,
         },
         ShortcutChip {
             key: "/help",
-            label: "帮助",
+            label: lang.pick("帮助", "Help"),
             action: HomeAction::Help,
         },
     ]
@@ -529,6 +543,7 @@ fn draw_shortcut_rows(
 fn select_home_sessions<'a>(
     sessions: &'a [SessionSummary],
     cwd: &str,
+    lang: crate::ui::rows::ToolLabelStyle,
 ) -> (&'static str, Vec<&'a SessionSummary>, usize) {
     let same_dir_all: Vec<&SessionSummary> = sessions
         .iter()
@@ -536,9 +551,17 @@ fn select_home_sessions<'a>(
         .collect();
     if !same_dir_all.is_empty() {
         let count = same_dir_all.len();
-        return ("最近会话 · 当前目录", same_dir_all.into_iter().take(3).collect(), count);
+        return (
+            lang.pick("最近会话 · 当前目录", "Recent Sessions · Current Dir"),
+            same_dir_all.into_iter().take(3).collect(),
+            count,
+        );
     }
-    ("最近会话", sessions.iter().take(3).collect(), sessions.len())
+    (
+        lang.pick("最近会话", "Recent Sessions"),
+        sessions.iter().take(3).collect(),
+        sessions.len(),
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -549,6 +572,7 @@ fn draw_recent_sessions(
     sessions: &[&SessionSummary],
     scoped_total: usize,
     all_total: usize,
+    lang: crate::ui::rows::ToolLabelStyle,
     hover: &HoverTarget,
     hits: &mut HomeHits,
 ) {
@@ -556,7 +580,13 @@ fn draw_recent_sessions(
         return;
     }
     let header_area = Rect::new(area.x, area.y, area.width, 1);
-    let right_meta = if scoped_total < all_total {
+    let right_meta = if lang.is_en() {
+        if scoped_total < all_total {
+            format!("{scoped_total} here / {all_total} total · Click to resume")
+        } else {
+            format!("{all_total} total · Click to resume")
+        }
+    } else if scoped_total < all_total {
         format!("当前 {scoped_total} / 共 {all_total} 条 · 点击恢复")
     } else {
         format!("共 {all_total} 条 · 点击恢复")
@@ -591,11 +621,15 @@ fn draw_recent_sessions(
             Span::styled("› ", theme::faint().patch(row_bg))
         };
         let label = if sess.title.trim().is_empty() {
-            format!("未命名会话 #{}", short_id(&sess.session_id))
+            format!(
+                "{} #{}",
+                lang.sidebar_untitled_session(),
+                short_id(&sess.session_id)
+            )
         } else {
             sess.title.clone()
         };
-        let time_str = format_compact_time(&sess.updated_at);
+        let time_str = format_compact_time_styled(&sess.updated_at, lang);
         let time_w = time_str.width();
         let text_style = if is_hover {
             theme::text().add_modifier(Modifier::BOLD).patch(row_bg)

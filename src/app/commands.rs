@@ -43,7 +43,10 @@ impl App {
 
         if self.connecting || self.transcript.session_id.is_none() {
             self.pending_images = attached;
-            self.toast("ACP 会话尚未就绪，请稍候", true);
+            self.toast(
+                self.tr("ACP 会话尚未就绪，请稍候", "ACP session not ready yet"),
+                true,
+            );
             return;
         }
 
@@ -70,15 +73,27 @@ impl App {
                 true
             }
             "model" => {
-                self.open_config_picker("model", "选择模型", PickerKind::Model);
+                self.open_config_picker(
+                    "model",
+                    self.tr("选择模型", "Select Model"),
+                    PickerKind::Model,
+                );
                 true
             }
             "effort" => {
-                self.open_config_picker("thought_level", "选择思考等级", PickerKind::Effort);
+                self.open_config_picker(
+                    "thought_level",
+                    self.tr("选择思考等级", "Select Reasoning Effort"),
+                    PickerKind::Effort,
+                );
                 true
             }
             "mode" => {
                 self.open_mode_picker();
+                true
+            }
+            "usage" => {
+                self.refresh_quota_manual();
                 true
             }
             "queue" => {
@@ -93,20 +108,28 @@ impl App {
                     self.set_queued_mode(next);
                 } else if sub.eq_ignore_ascii_case("send") {
                     if !self.send_queued_head_immediately() {
-                        self.toast("当前待发队列为空", false);
+                        self.toast(self.tr("当前待发队列为空", "Queue is empty"), false);
                     }
                 } else if sub.eq_ignore_ascii_case("pop") {
                     if !self.recall_last_queued_to_editor() {
-                        self.toast("当前待发队列为空", false);
+                        self.toast(self.tr("当前待发队列为空", "Queue is empty"), false);
                     }
                 } else if sub.eq_ignore_ascii_case("clear") {
                     let cleared = self.clear_queued_messages();
-                    self.toast(format!("已清空 {cleared} 条待发队列消息"), false);
+                    let msg = if self.tool_labels.is_en() {
+                        format!("Cleared {cleared} queued message(s)")
+                    } else {
+                        format!("已清空 {cleared} 条待发队列消息")
+                    };
+                    self.toast(msg, false);
                 } else if let Some(mode) = QueuedMode::parse(sub) {
                     self.set_queued_mode(mode);
                 } else {
                     self.toast(
-                        "用法: /queue [queue|steer|toggle|send|pop|clear]",
+                        self.tr(
+                            "用法: /queue [queue|steer|toggle|send|pop|clear]",
+                            "Usage: /queue [queue|steer|toggle|send|pop|clear]",
+                        ),
                         true,
                     );
                 }
@@ -172,9 +195,12 @@ impl App {
                 self.save_prefs();
                 self.toast(
                     if on {
-                        "已开启主题铺底色"
+                        self.tr("已开启主题铺底色", "Theme background fill enabled")
                     } else {
-                        "已切换为透明背景（继承终端）"
+                        self.tr(
+                            "已切换为透明背景（继承终端）",
+                            "Switched to transparent background",
+                        )
                     },
                     false,
                 );
@@ -196,20 +222,33 @@ impl App {
                 if arg.eq_ignore_ascii_case("all") {
                     let md = self.transcript.full_conversation_markdown();
                     if md.is_empty() {
-                        self.toast("当前会话暂无可复制内容", true);
+                        self.toast(
+                            self.tr("当前会话暂无可复制内容", "Nothing to copy in this session"),
+                            true,
+                        );
                     } else {
                         let chars = md.chars().count();
                         clipboard::copy_text(&md);
-                        self.toast(format!("已复制完整对话记录 ({chars} 字符)"), false);
+                        let msg = if self.tool_labels.is_en() {
+                            format!("Copied full conversation ({chars} chars)")
+                        } else {
+                            format!("已复制完整对话记录 ({chars} 字符)")
+                        };
+                        self.toast(msg, false);
                     }
                 } else {
                     let n = arg.parse::<usize>().unwrap_or(1).max(1);
                     if let Some(text) = self.transcript.nth_assistant_text(n) {
                         let chars = text.chars().count();
                         clipboard::copy_text(text);
-                        self.toast(format!("已复制第 {n} 条（倒数）Agent 回答 ({chars} 字符)"), false);
+                        let msg = if self.tool_labels.is_en() {
+                            format!("Copied reply #{n} ({chars} chars)")
+                        } else {
+                            format!("已复制第 {n} 条（倒数）Agent 回答 ({chars} 字符)")
+                        };
+                        self.toast(msg, false);
                     } else {
-                        self.toast("暂无可复制的回答", true);
+                        self.toast(self.tr("暂无可复制的回答", "No reply to copy"), true);
                     }
                 }
                 true
@@ -219,9 +258,15 @@ impl App {
                 self.mouse_toggle_pending = Some(self.mouse_capture);
                 self.toast(
                     if self.mouse_capture {
-                        "已开启鼠标滚轮与点击交互（按住 Shift 可终端划词）"
+                        self.tr(
+                            "已开启鼠标滚轮与点击交互（按住 Shift 可终端划词）",
+                            "Mouse capture enabled (hold Shift for native select)",
+                        )
                     } else {
-                        "已关闭鼠标捕获（可直接终端划词，PgUp/PgDn 翻页）"
+                        self.tr(
+                            "已关闭鼠标捕获（可直接终端划词）",
+                            "Mouse capture disabled (native terminal select)",
+                        )
                     },
                     false,
                 );
@@ -325,22 +370,27 @@ impl App {
         self.save_prefs();
         self.toast(
             if self.show_sidebar {
-                "已开启右侧边栏"
+                self.tr("已开启右侧边栏", "Sidebar shown")
             } else {
-                "已隐藏右侧边栏"
+                self.tr("已隐藏右侧边栏", "Sidebar hidden")
             },
             false,
         );
     }
 
-    /// 切换工具描述风格、持久化用户偏好并提示生效。
+    /// 切换界面与工具描述风格、持久化用户偏好并提示生效。
     ///
     /// 参数:
-    /// - `style`: 目标工具描述风格
+    /// - `style`: 目标风格
     pub(super) fn set_tool_labels_style(&mut self, style: ToolLabelStyle) {
         self.tool_labels = style;
         self.save_prefs();
-        self.toast(format!("工具描述风格已切换为：{}", style.label()), false);
+        let msg = if style.is_en() {
+            format!("UI & tool language switched to: {}", style.label())
+        } else {
+            format!("界面与工具风格已切换为：{}", style.label())
+        };
+        self.toast(msg, false);
     }
 
     /// 应用持久化的思考与待办展示紧凑度偏好（启动加载及切换会话后同步调用）。
@@ -383,10 +433,19 @@ impl App {
                 self.transcript
                     .apply_thought_display_all(crate::transcript::ThoughtDisplay::Expanded);
                 self.save_prefs();
-                self.toast("已将思考块切换为展开全部", false);
+                self.toast(
+                    self.tr("已将思考块切换为展开全部", "Thought display: expanded"),
+                    false,
+                );
             }
             "toggle" => self.set_thought_compact(!self.thought_compact),
-            _ => self.toast("用法: /thought [compact|preview|expanded|toggle]", true),
+            _ => self.toast(
+                self.tr(
+                    "用法: /thought [compact|preview|expanded|toggle]",
+                    "Usage: /thought [compact|preview|expanded|toggle]",
+                ),
+                true,
+            ),
         }
     }
 
@@ -405,9 +464,9 @@ impl App {
         self.save_prefs();
         self.toast(
             if compact {
-                "思考展示已切换为单行收起"
+                self.tr("思考展示已切换为单行收起", "Thought display: compact")
             } else {
-                "思考展示已切换为末尾 3 行预览"
+                self.tr("思考展示已切换为末尾 3 行预览", "Thought display: preview")
             },
             false,
         );
@@ -431,7 +490,13 @@ impl App {
                 self.set_todos_compact(false);
             }
             "toggle" => self.set_todos_compact(!self.todos_compact),
-            _ => self.toast("用法: /todos [compact|expand|toggle]", true),
+            _ => self.toast(
+                self.tr(
+                    "用法: /todos [compact|expand|toggle]",
+                    "Usage: /todos [compact|expand|toggle]",
+                ),
+                true,
+            ),
         }
     }
 
@@ -446,9 +511,9 @@ impl App {
         self.save_prefs();
         self.toast(
             if compact {
-                "待办 (Todos) 已切换为单行收起"
+                self.tr("待办 (Todos) 已切换为单行收起", "Todos display: compact")
             } else {
-                "待办 (Todos) 已切换为展开清单"
+                self.tr("待办 (Todos) 已切换为展开清单", "Todos display: expanded")
             },
             false,
         );

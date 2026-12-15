@@ -75,7 +75,12 @@ impl App {
                 }
                 if is_load {
                     self.subagents.on_session_loaded(Some(&session_id));
-                    self.toast(format!("已恢复会话 #{}", short_id(&session_id)), false);
+                    let msg = if self.tool_labels.is_en() {
+                        format!("Resumed session #{}", short_id(&session_id))
+                    } else {
+                        format!("已恢复会话 #{}", short_id(&session_id))
+                    };
+                    self.toast(msg, false);
                     self.auto_follow = true;
                 }
                 if has_new_config {
@@ -155,6 +160,8 @@ impl App {
                 stop_reason,
                 usage,
             } => {
+                self.quota
+                    .maybe_refresh(crate::quota::QuotaRefreshReason::TurnFinished);
                 if self.route_background_prompt_finished(prompt_id, &stop_reason, usage.as_ref()) {
                     return;
                 }

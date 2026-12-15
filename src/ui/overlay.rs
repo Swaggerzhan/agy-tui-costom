@@ -13,7 +13,8 @@ use crate::linebreak;
 use crate::theme;
 use crate::transcript::short_id;
 pub use super::format::{
-    format_relative_time, parse_timestamp_secs, same_directory, shorten_path_left,
+    format_relative_time, format_relative_time_styled, parse_timestamp_secs, same_directory,
+    shorten_path_left,
 };
 pub use super::overlay_drawers::{draw_completion_menu, draw_permission_drawer};
 use super::HoverTarget;
@@ -108,7 +109,8 @@ impl PickerState {
 
     pub fn filtered(&self) -> Vec<(usize, &PickerItem)> {
         let q = self.query.trim().to_ascii_lowercase();
-        self.items
+        let mut out: Vec<(usize, &PickerItem)> = self
+            .items
             .iter()
             .enumerate()
             .filter(|(_, item)| {
@@ -124,7 +126,23 @@ impl PickerState {
                     || item.id.to_ascii_lowercase().contains(&q)
                     || item.meta.to_ascii_lowercase().contains(&q)
             })
-            .collect()
+            .collect();
+        if self.kind == PickerKind::Commands && !q.is_empty() {
+            out.sort_by_key(|(idx, item)| {
+                let id = item.id.to_ascii_lowercase();
+                let rank = if id == q {
+                    0u8
+                } else if id.starts_with(&q) {
+                    1u8
+                } else if id.contains(&q) {
+                    2u8
+                } else {
+                    3u8
+                };
+                (rank, *idx)
+            });
+        }
+        out
     }
 
     #[allow(dead_code)]
@@ -197,9 +215,10 @@ pub fn draw_picker(
     picker: &PickerState,
     hover: &HoverTarget,
     tick: usize,
+    lang: crate::ui::rows::ToolLabelStyle,
 ) -> PickerHits {
     if picker.kind == PickerKind::Resume {
-        return draw_resume_picker(frame, area, picker, hover, tick);
+        return draw_resume_picker(frame, area, picker, hover, tick, lang);
     }
 
     let max_w = area.width.max(1);
@@ -231,8 +250,11 @@ pub fn draw_picker(
             popup,
             bottom_y,
             &[
-                ("↑↓/滚轮 浏览 · ", None),
-                ("Esc/点外部 关闭", Some(OverlayFooterAction::Close)),
+                (lang.pick("↑↓/滚轮 浏览 · ", "↑↓/Scroll browse · "), None),
+                (
+                    lang.pick("Esc/点外部 关闭", "Esc/Outside close"),
+                    Some(OverlayFooterAction::Close),
+                ),
             ],
             hover,
         )
@@ -241,10 +263,16 @@ pub fn draw_picker(
             popup,
             bottom_y,
             &[
-                ("↑↓/点击 选择 · ", None),
-                ("Enter 确认", Some(OverlayFooterAction::Confirm)),
+                (lang.pick("↑↓/点击 选择 · ", "↑↓/Click select · "), None),
+                (
+                    lang.pick("Enter 确认", "Enter confirm"),
+                    Some(OverlayFooterAction::Confirm),
+                ),
                 (" · ", None),
-                ("Esc/点外部 关闭", Some(OverlayFooterAction::Close)),
+                (
+                    lang.pick("Esc/点外部 关闭", "Esc/Outside close"),
+                    Some(OverlayFooterAction::Close),
+                ),
             ],
             hover,
         )
@@ -287,7 +315,10 @@ pub fn draw_picker(
         let search_line = if picker.query.is_empty() {
             Line::from(vec![
                 Span::styled(" ❯ ", theme::accent()),
-                Span::styled("输入关键字筛选…", theme::faint()),
+                Span::styled(
+                    lang.pick("输入关键字筛选…", "Type to filter…"),
+                    theme::faint(),
+                ),
             ])
         } else {
             Line::from(vec![
@@ -334,7 +365,10 @@ pub fn draw_picker(
 
     let mut lines = Vec::new();
     if filtered.is_empty() {
-        lines.push(Line::styled("  无匹配项", theme::dim()));
+        lines.push(Line::styled(
+            lang.pick("  无匹配项", "  No matches"),
+            theme::dim(),
+        ));
     } else {
         for (row_offset, (i, (_, item))) in filtered.iter().enumerate().skip(start).take(visible).enumerate() {
             if picker.kind != PickerKind::Help {
@@ -443,6 +477,7 @@ fn draw_resume_picker(
     picker: &PickerState,
     hover: &HoverTarget,
     tick: usize,
+    lang: crate::ui::rows::ToolLabelStyle,
 ) -> PickerHits {
     let max_w = area.width.max(1);
     let w = area.width.saturating_sub(4).clamp(46.min(max_w), 96.min(max_w));
@@ -466,9 +501,12 @@ fn draw_resume_picker(
 
     let sel = picker.selected.min(filtered.len().saturating_sub(1));
 
-    let title_line = Line::from(vec![Span::styled(" 会话列表 ", theme::accent_bold())]);
+    let title_line = Line::from(vec![Span::styled(
+        lang.pick(" 会话列表 ", " Sessions "),
+        theme::accent_bold(),
+    )]);
     let pos_label = if filtered.is_empty() {
-        " 0 条 ".to_string()
+        lang.pick(" 0 条 ", " 0 ").to_string()
     } else {
         format!(" {}/{} ", sel + 1, filtered.len())
     };
@@ -477,10 +515,19 @@ fn draw_resume_picker(
         popup,
         bottom_y,
         &[
-            ("↑↓/点击 选择 · ", None),
-            ("Enter 切换", Some(OverlayFooterAction::Confirm)),
-            (" · Ctrl+D×2 删除 · ", None),
-            ("Esc/点外部 关闭", Some(OverlayFooterAction::Close)),
+            (lang.pick("↑↓/点击 选择 · ", "↑↓/Click select · "), None),
+            (
+                lang.pick("Enter 切换", "Enter switch"),
+                Some(OverlayFooterAction::Confirm),
+            ),
+            (
+                lang.pick(" · Ctrl+D×2 删除 · ", " · Ctrl+D×2 delete · "),
+                None,
+            ),
+            (
+                lang.pick("Esc/点外部 关闭", "Esc/Outside close"),
+                Some(OverlayFooterAction::Close),
+            ),
         ],
         hover,
     );
@@ -505,7 +552,13 @@ fn draw_resume_picker(
     let search_line = if picker.query.is_empty() {
         Line::from(vec![
             Span::styled(" ❯ ", theme::accent()),
-            Span::styled("输入关键字筛选（标题 / ID / 运行状态）…", theme::faint()),
+            Span::styled(
+                lang.pick(
+                    "输入关键字筛选（标题 / ID / 运行状态）…",
+                    "Filter sessions (title / ID / status)…",
+                ),
+                theme::faint(),
+            ),
         ])
     } else {
         Line::from(vec![
@@ -549,9 +602,9 @@ fn draw_resume_picker(
     let mut lines: Vec<Line<'static>> = Vec::new();
     if filtered.is_empty() {
         let empty_msg = if !picker.query.is_empty() {
-            "  无匹配的会话"
+            lang.pick("  无匹配的会话", "  No matching sessions")
         } else {
-            "  暂无历史会话"
+            lang.pick("  暂无历史会话", "  No sessions")
         };
         lines.push(Line::default());
         lines.push(Line::styled(
@@ -598,8 +651,8 @@ fn draw_resume_picker(
             None => st,
         };
 
-        let is_waiting = item.meta.starts_with("[待输入]");
-        let is_running = item.meta.starts_with("[运行中]");
+        let is_waiting = item.meta.starts_with("[待输入]") || item.meta.starts_with("[Wait]");
+        let is_running = item.meta.starts_with("[运行中]") || item.meta.starts_with("[Run]");
         let is_unread_done = item.meta.starts_with("[Done]") || item.meta.starts_with("[已完成]");
         let spinner_sym = match (tick / 2) % 4 {
             0 => "◐ ",
@@ -633,7 +686,8 @@ fn draw_resume_picker(
 
         // 第 1 行：左 [标题] + 右 [实时状态与最近时间 / 删除二次确认提示]
         let time_str = if is_delete_armed {
-            " 再按 Ctrl+D 确认删除 ".to_string()
+            lang.pick(" 再按 Ctrl+D 确认删除 ", " Press Ctrl+D again to delete ")
+                .to_string()
         } else if item.meta.is_empty() {
             String::new()
         } else {
@@ -675,7 +729,11 @@ fn draw_resume_picker(
 
         // 第 2 行：左 [#id · ▶ 正在运行的信息] + 右 [当前会话]
         let id_str = format!("#{}", short_id(&item.id));
-        let active_tag = if item.active { " 当前会话 " } else { "" };
+        let active_tag = if item.active {
+            lang.pick(" 当前会话 ", " Current ")
+        } else {
+            ""
+        };
         let fixed_w = 4 + id_str.width() + active_tag.width() + 4;
         let info_room = max_w.saturating_sub(fixed_w);
         let live_str = if !item.detail.is_empty() && info_room >= 4 {

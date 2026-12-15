@@ -86,6 +86,7 @@ pub enum HoverTarget {
     None,
     SidebarBackground(u64),
     SidebarSubagent(u64),
+    SidebarQuota,
     SidebarTodo,
     InlineButton {
         row: u16,
@@ -206,6 +207,7 @@ pub struct ViewState<'a> {
     pub toast: Option<(&'a str, bool)>,
     pub background_tasks: &'a [BackgroundTask],
     pub subagents: &'a [crate::subagent::Agent],
+    pub quota: &'a crate::quota::QuotaTracker,
     pub recent_sessions: &'a [SessionSummary],
     pub sidebar_workers: &'a [SidebarWorkerItem],
     pub sidebar_sessions: &'a [SidebarSessionItem],
@@ -269,9 +271,9 @@ pub fn draw(frame: &mut Frame, view: &ViewState<'_>, cache: &mut MdCache) -> Fra
     let main_area = Rect::new(full.x, full.y, full.width.saturating_sub(side_w), full.height);
     let side_area = Rect::new(full.right().saturating_sub(side_w), full.y, side_w, full.height);
 
-    // 主栏左右优雅留白，超宽屏限制舒适阅读行宽上限（<= 116 列）
-    let content_w = if main_area.width >= 86 {
-        (((u32::from(main_area.width) * 92) / 100) as u16).min(116)
+    // 主栏取消 116 列硬上限：宽终端下直接铺满可用宽度（仅左右各留 2 列边距，便于左右分栏 Diff 与宽代码展示）
+    let content_w = if main_area.width >= 20 {
+        main_area.width.saturating_sub(4)
     } else {
         main_area
             .width
@@ -552,12 +554,24 @@ pub fn draw(frame: &mut Frame, view: &ViewState<'_>, cache: &mut MdCache) -> Fra
     // 3. 权限审批抽屉 / 代理提问抽屉 / 圆角输入框
     let mut overlay_hits = OverlayHits::default();
     let mut input_layout = if let Some((req, sel)) = view.permission {
-        overlay_hits.permission =
-            overlay::draw_permission_drawer(frame, box_area, req, sel, view.hover);
+        overlay_hits.permission = overlay::draw_permission_drawer(
+            frame,
+            box_area,
+            req,
+            sel,
+            view.hover,
+            view.tool_labels,
+        );
         InputBoxLayout::default()
     } else if let Some(el) = view.elicitation {
-        overlay_hits.elicitation =
-            elicitation::draw_elicitation_drawer(frame, box_area, el, view.hover, mask.allow_cursor);
+        overlay_hits.elicitation = elicitation::draw_elicitation_drawer(
+            frame,
+            box_area,
+            el,
+            view.hover,
+            mask.allow_cursor,
+            view.tool_labels,
+        );
         InputBoxLayout::default()
     } else {
         draw_input_box(
@@ -573,6 +587,7 @@ pub fn draw(frame: &mut Frame, view: &ViewState<'_>, cache: &mut MdCache) -> Fra
                 queued_count: view.queued_count,
                 queued_head_preview: view.queued_head_preview,
                 busy: view.busy,
+                tool_labels: view.tool_labels,
             },
         )
     };
@@ -600,6 +615,7 @@ pub fn draw(frame: &mut Frame, view: &ViewState<'_>, cache: &mut MdCache) -> Fra
                 tick: view.tick,
                 background_tasks: view.background_tasks,
                 subagents: view.subagents,
+                quota: view.quota,
                 started_at: view.started_at,
                 sidebar_workers: view.sidebar_workers,
                 sidebar_sessions: view.sidebar_sessions,
@@ -625,10 +641,12 @@ pub fn draw(frame: &mut Frame, view: &ViewState<'_>, cache: &mut MdCache) -> Fra
             menu,
             view.completion_selected,
             view.hover,
+            view.tool_labels,
         );
     }
     if let Some(picker) = view.picker {
-        overlay_hits.picker = overlay::draw_picker(frame, full, picker, view.hover, view.tick);
+        overlay_hits.picker =
+            overlay::draw_picker(frame, full, picker, view.hover, view.tick, view.tool_labels);
     }
     if let Some(wx) = view.wechat_login {
         wechat_qr::draw(frame, full, wx);

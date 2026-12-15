@@ -130,7 +130,12 @@ impl App {
                         if !extracted.is_empty() {
                             let chars = extracted.chars().count();
                             clipboard::copy_text(&extracted);
-                            self.toast(format!("已复制选中内容 ({chars} 字符)"), false);
+                            let msg = if self.tool_labels.is_en() {
+                                format!("Copied selection ({chars} chars)")
+                            } else {
+                                format!("已复制选中内容 ({chars} 字符)")
+                            };
+                            self.toast(msg, false);
                         } else {
                             self.selection = None;
                         }
@@ -203,9 +208,12 @@ impl App {
         if rect_contains(self.last_hits.footer.usage_cell, col, row) {
             return HoverTarget::UsageCell;
         }
-        // 2. 右侧边栏紧凑交互项（待办、子代理、后台任务、上下文进度区、最近会话）
+        // 2. 右侧边栏紧凑交互项（配额用量、子代理、后台任务、最近会话）
         let side = &self.last_hits.sidebar;
         if side.area.width > 0 && col >= side.area.x && col < side.area.right() {
+            if rect_contains(side.quota_area, col, row) {
+                return HoverTarget::SidebarQuota;
+            }
             if rect_contains(side.todo_area, col, row) {
                 return HoverTarget::SidebarTodo;
             }
@@ -371,10 +379,16 @@ impl App {
             .copied()
         {
             match action {
-                HomeAction::Model => self.open_config_picker("model", "选择模型", PickerKind::Model),
-                HomeAction::Effort => {
-                    self.open_config_picker("thought_level", "选择思考等级", PickerKind::Effort)
-                }
+                HomeAction::Model => self.open_config_picker(
+                    "model",
+                    self.tr("选择模型", "Select Model"),
+                    PickerKind::Model,
+                ),
+                HomeAction::Effort => self.open_config_picker(
+                    "thought_level",
+                    self.tr("选择思考等级", "Select Reasoning Effort"),
+                    PickerKind::Effort,
+                ),
                 HomeAction::Mode => self.open_mode_picker(),
                 HomeAction::Queue => self.open_queue_picker(),
                 HomeAction::Resume => self.open_resume_picker(),
@@ -421,6 +435,10 @@ impl App {
             self.toggle_todo_bar();
             return;
         }
+        if let HoverTarget::SidebarQuota = self.resolve_hover_target(col, row) {
+            self.refresh_quota_manual();
+            return;
+        }
         if let HoverTarget::SidebarTodo = self.resolve_hover_target(col, row) {
             if let Some(entry_id) = self.last_hits.sidebar.todo_entry_id {
                 self.transcript.set_entry_expanded(entry_id, true);
@@ -449,12 +467,16 @@ impl App {
         }
         if let Some(chip) = self.last_hits.footer.hit_chip(col, row) {
             match chip {
-                crate::ui::FooterChip::Model => {
-                    self.open_config_picker("model", "选择模型", PickerKind::Model)
-                }
-                crate::ui::FooterChip::Effort => {
-                    self.open_config_picker("thought_level", "选择思考等级", PickerKind::Effort)
-                }
+                crate::ui::FooterChip::Model => self.open_config_picker(
+                    "model",
+                    self.tr("选择模型", "Select Model"),
+                    PickerKind::Model,
+                ),
+                crate::ui::FooterChip::Effort => self.open_config_picker(
+                    "thought_level",
+                    self.tr("选择思考等级", "Select Reasoning Effort"),
+                    PickerKind::Effort,
+                ),
                 crate::ui::FooterChip::Mode => self.open_mode_picker(),
                 crate::ui::FooterChip::Queue => self.open_queue_picker(),
             }

@@ -13,6 +13,7 @@ use crate::ui::rows::InlineAction;
 fn make_app(width: u16, height: u16) -> (App, Terminal<TestBackend>) {
     theme::init(ThemePreset::MiyuLavender, true);
     let mut app = App::new(None, "workspace".into(), None, true, false);
+    app.tool_labels = crate::ui::rows::ToolLabelStyle::Zh;
     app.connecting = false;
     app.auto_follow = false;
     app.transcript.session_id = Some("fold-test".into());

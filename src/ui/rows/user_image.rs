@@ -405,6 +405,7 @@ mod tests {
         term_image::probe::test_override::set(Some(ImageProtocol::Halfblock));
 
         let mut app = App::new(None, "/tmp/agy-tui".into(), None, false, false);
+        app.tool_labels = crate::ui::rows::ToolLabelStyle::Zh;
         app.connecting = false;
         app.transcript.push_user(
             "[图片 4] 这是啥".into(),
@@ -510,6 +511,7 @@ mod tests {
         term_image::probe::test_override::set(Some(ImageProtocol::Halfblock));
 
         let mut app = App::new(None, "/tmp/agy-tui".into(), None, false, false);
+        app.tool_labels = crate::ui::rows::ToolLabelStyle::Zh;
         app.connecting = false;
         app.handle_acp_event(AcpEvent::Update {
             session_id: String::new(),

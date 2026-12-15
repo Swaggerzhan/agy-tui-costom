@@ -56,6 +56,7 @@ pub fn draw_elicitation_drawer(
     state: &ElicitationState,
     hover: &HoverTarget,
     show_cursor: bool,
+    lang: crate::ui::rows::ToolLabelStyle,
 ) -> ElicitationHits {
     let mut hits = ElicitationHits {
         area,
@@ -66,13 +67,18 @@ pub fn draw_elicitation_drawer(
 
     let field_count = state.req.fields.len();
     let title = if field_count > 1 {
-        format!(" ◇ 代理提问 ({}/{}) ", state.active_field + 1, field_count)
+        format!(
+            " ◇ {} ({}/{}) ",
+            lang.pick("代理提问", "Agent Question"),
+            state.active_field + 1,
+            field_count
+        )
     } else {
-        " ◇ 代理提问 ".to_string()
+        format!(" ◇ {} ", lang.pick("代理提问", "Agent Question"))
     };
 
     let bottom_y = area.bottom().saturating_sub(1);
-    let (hint_line, footer_actions) = build_footer_hints(area, bottom_y, state, hover);
+    let (hint_line, footer_actions) = build_footer_hints(area, bottom_y, state, hover, lang);
     hits.footer_actions = footer_actions;
 
     let inner = Rect::new(
@@ -89,7 +95,7 @@ pub fn draw_elicitation_drawer(
 
     // 1. 构造固定在顶部的多题切换页签行（不随下方题干与选项滚出视野）
     let (tab_line, raw_tabs) = if field_count > 1 && state.req.mode != "url" {
-        build_tabs_line(state, inner)
+        build_tabs_line(state, inner, lang)
     } else {
         (None, Vec::new())
     };
@@ -221,17 +227,26 @@ fn build_footer_hints(
     bottom_y: u16,
     state: &ElicitationState,
     hover: &HoverTarget,
+    lang: crate::ui::rows::ToolLabelStyle,
 ) -> (Line<'static>, Vec<(Rect, OverlayFooterAction)>) {
     let field_count = state.req.fields.len();
     if state.req.mode == "url" || field_count == 0 {
-        let mut segs: Vec<(&str, Option<OverlayFooterAction>)> =
-            vec![("Enter 确认", Some(OverlayFooterAction::Confirm))];
+        let mut segs: Vec<(&str, Option<OverlayFooterAction>)> = vec![(
+            lang.pick("Enter 确认", "Enter confirm"),
+            Some(OverlayFooterAction::Confirm),
+        )];
         if state.req.url.is_some() {
             segs.push((" · ", None));
-            segs.push(("O 打开链接", Some(OverlayFooterAction::OpenUrl)));
+            segs.push((
+                lang.pick("O 打开链接", "O open URL"),
+                Some(OverlayFooterAction::OpenUrl),
+            ));
         }
         segs.push((" · ", None));
-        segs.push(("Esc 取消", Some(OverlayFooterAction::Close)));
+        segs.push((
+            lang.pick("Esc 取消", "Esc cancel"),
+            Some(OverlayFooterAction::Close),
+        ));
         return build_right_hint_line(area, bottom_y, &segs, hover);
     }
     let active = state.active_field.min(field_count - 1);
@@ -239,24 +254,32 @@ fn build_footer_hints(
     let is_editing = state.answers[active].editing_text;
     let prefix = match (&field.kind, is_editing, field_count > 1) {
         (ElicitationFieldKind::Text { .. } | ElicitationFieldKind::Number { .. }, _, true) => {
-            "输入回答 · Tab 切题 · "
+            lang.pick("输入回答 · Tab 切题 · ", "Type answer · Tab next · ")
         }
         (ElicitationFieldKind::Text { .. } | ElicitationFieldKind::Number { .. }, _, false) => {
-            "输入回答 · "
+            lang.pick("输入回答 · ", "Type answer · ")
         }
-        (_, true, _) => "输入自定义内容 · ",
-        (ElicitationFieldKind::MultiSelect { .. }, false, _) => "点击/Space 勾选 · ",
-        (_, false, true) => "点击/↑↓ 选择 · ←→ 切题 · ",
-        (_, false, false) => "点击/↑↓ 选择 · ",
+        (_, true, _) => lang.pick("输入自定义内容 · ", "Type custom text · "),
+        (ElicitationFieldKind::MultiSelect { .. }, false, _) => {
+            lang.pick("点击/Space 勾选 · ", "Click/Space toggle · ")
+        }
+        (_, false, true) => lang.pick("点击/↑↓ 选择 · ←→ 切题 · ", "Click/↑↓ select · ←→ switch · "),
+        (_, false, false) => lang.pick("点击/↑↓ 选择 · ", "Click/↑↓ select · "),
     };
     build_right_hint_line(
         area,
         bottom_y,
         &[
             (prefix, None),
-            ("Enter 提交", Some(OverlayFooterAction::Confirm)),
+            (
+                lang.pick("Enter 提交", "Enter submit"),
+                Some(OverlayFooterAction::Confirm),
+            ),
             (" · ", None),
-            ("Esc 取消", Some(OverlayFooterAction::Close)),
+            (
+                lang.pick("Esc 取消", "Esc cancel"),
+                Some(OverlayFooterAction::Close),
+            ),
         ],
         hover,
     )
@@ -266,6 +289,7 @@ fn build_footer_hints(
 fn build_tabs_line(
     state: &ElicitationState,
     inner: Rect,
+    lang: crate::ui::rows::ToolLabelStyle,
 ) -> (Option<Line<'static>>, Vec<(u16, u16, usize)>) {
     let p = theme::palette();
     let field_count = state.req.fields.len();
@@ -276,7 +300,7 @@ fn build_tabs_line(
     for i in 0..field_count {
         let done = state.is_field_answered(i);
         let mark = if done { "✓" } else { "·" };
-        let label = format!(" {mark} 问题{} ", i + 1);
+        let label = format!(" {mark} {}{} ", lang.pick("问题", "Q"), i + 1);
         let label_w = u16::try_from(label.width()).unwrap_or(0);
         if tab_x < inner.right() && label_w > 0 {
             let w = label_w.min(inner.right().saturating_sub(tab_x));
@@ -378,6 +402,7 @@ mod tests {
     fn elicitation_drawer_handles_single_write_in_and_multi_select_without_blocking() {
         theme::init(ThemePreset::MiyuLavender, true);
         let mut app = App::new(None, r"D:\Code\agy-tui".into(), None, true, true);
+        app.tool_labels = crate::ui::rows::ToolLabelStyle::Zh;
         app.connecting = false;
         app.busy = true;
 
