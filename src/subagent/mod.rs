@@ -6,6 +6,7 @@ mod parent;
 #[cfg(test)]
 mod tests;
 
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
@@ -13,15 +14,57 @@ use serde_json::Value;
 
 use crate::transcript::{ToolSnapshot, format_duration, short_id};
 use log::Cursor;
-use metadata::{Launch, child_ids, field};
+use metadata::{
+    Launch, ReportedSubagentState, child_ids, field, parse_subagent_list, session_id_list,
+};
 use parent::ParentLog;
 
-/// 根据 `name` 判断该工具是否启动子代理，消息发送和管理操作不新建记录。
+const LAUNCH_IDLE_TIMEOUT: Duration = Duration::from_secs(90);
+
+/// 根据 `name` 判断该工具是否属于子代理启动族；消息发送和管理操作不新建卡片记录。
 pub fn is_subagent_family_tool(name: &str) -> bool {
     matches!(
         name.to_ascii_lowercase().as_str(),
         "invoke_subagent" | "swarm" | "run_workflow"
     )
+}
+
+/// 判断一次工具调用是否实际创建/启动子代理（排除 `swarm` 的查询、改名与终止等管理动作）。
+pub(super) fn is_subagent_launch_call(name: &str, args: Option<&Value>) -> bool {
+    if !is_subagent_family_tool(name) {
+        return false;
+    }
+    if name.eq_ignore_ascii_case("swarm") {
+        let action = args
+            .map(|value| field(value, &["action", "Action"]).to_ascii_lowercase())
+            .unwrap_or_default();
+        return action.is_empty() || action == "add";
+    }
+    true
+}
+
+fn is_tool_succeeded(status: &str) -> bool {
+    matches!(
+        status.trim().to_ascii_lowercase().as_str(),
+        "completed" | "succeeded" | "done"
+    )
+}
+
+fn is_tool_failed(status: &str) -> bool {
+    matches!(
+        status.trim().to_ascii_lowercase().as_str(),
+        "failed" | "error" | "cancelled" | "canceled"
+    )
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct StepSignature {
+    kind: String,
+    status: String,
+    has_error: bool,
+    has_content: bool,
+    tool_calls_len: usize,
+    output_tokens: u64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -82,6 +125,10 @@ pub struct Agent {
     last_stamp: Option<chrono::DateTime<chrono::FixedOffset>>,
     observed_duration: Duration,
     last_step: Option<u64>,
+    last_planner_step: Option<u64>,
+    seen_steps: HashMap<u64, StepSignature>,
+    killed_by_parent: bool,
+    last_wakeup_entry_id: Option<u64>,
     tokens: u64,
 }
 
@@ -106,7 +153,30 @@ impl Agent {
             last_stamp: None,
             observed_duration: Duration::ZERO,
             last_step: None,
+            last_planner_step: None,
+            seen_steps: HashMap::new(),
+            killed_by_parent: false,
+            last_wakeup_entry_id: None,
         }
+    }
+
+    /// 将当前子代理收敛为明确的已停止状态，并清理当前执行工具。
+    fn mark_stopped(&mut self, killed_by_parent: bool) {
+        self.phase = Phase::Stopped;
+        self.current_tool.clear();
+        if killed_by_parent {
+            self.killed_by_parent = true;
+        }
+    }
+
+    /// 按是否已向父会话汇报过结果，将活跃子代理收敛为 `Completed` 或 `Stopped`。
+    fn settle_idle(&mut self) {
+        self.phase = if self.reported_to_parent {
+            Phase::Completed
+        } else {
+            Phase::Stopped
+        };
+        self.current_tool.clear();
     }
 
     /// 返回子代理纯角色名称（去除重复状态前缀，供侧边栏配合前置状态图标精简展示）。
@@ -177,47 +247,131 @@ impl Agent {
     }
 
     /// 归纳 `row` 的模型、工具与终态；`parent_id` 用于区分向父会话和其他代理发送的消息。
-    fn observe(&mut self, row: &Value, parent_id: &str) {
+    ///
+    /// 返回:
+    /// - 本条记录为新记录或同一步状态发生变化时返回 `true`，完全重复回放返回 `false`
+    fn observe(&mut self, row: &Value, parent_id: &str) -> bool {
+        if self.killed_by_parent {
+            return false;
+        }
         let kind = row["type"].as_str().unwrap_or("");
-        if self.phase.finished() {
-            return;
-        }
-        // 1. 日志重写或回放时按步骤编号去重，耗时取日志时间而非打开历史会话的时间
-        if let Some(step) = row["step_index"].as_u64() {
-            if self.last_step.is_some_and(|previous| step <= previous) {
-                return;
+        let status_upper = row["status"]
+            .as_str()
+            .unwrap_or("")
+            .trim()
+            .to_ascii_uppercase();
+        let has_error = !row["error"].is_null()
+            && row["error"]
+                .as_str()
+                .is_none_or(|text| !text.trim().is_empty());
+        let has_content = row["content"]
+            .as_str()
+            .is_some_and(|text| !text.trim().is_empty());
+        let tool_calls = row["tool_calls"]
+            .as_array()
+            .filter(|calls| !calls.is_empty());
+        let tool_calls_len = tool_calls.map_or(0, Vec::len);
+        let output_tokens = row["output_tokens"].as_u64().unwrap_or(0);
+
+        // 1. 按步骤签名去重：完全一致的回放直接跳过，但同一步状态发生跃迁（如 RUNNING -> CANCELED/DONE）必须放行且不重复累加 token
+        let step_index = row["step_index"].as_u64();
+        let mut token_delta = output_tokens;
+        if let Some(step) = step_index {
+            let sig = StepSignature {
+                kind: kind.to_string(),
+                status: status_upper.clone(),
+                has_error,
+                has_content,
+                tool_calls_len,
+                output_tokens,
+            };
+            if let Some(prev) = self.seen_steps.get(&step) {
+                if *prev == sig {
+                    return false;
+                }
+                token_delta = output_tokens.saturating_sub(prev.output_tokens);
             }
-            self.last_step = Some(step);
+            self.seen_steps.insert(step, sig);
+            self.last_step = Some(self.last_step.map_or(step, |prev| prev.max(step)));
         }
+
         if let Some(stamp) = row["created_at"]
             .as_str()
             .and_then(|raw| chrono::DateTime::parse_from_rfc3339(raw).ok())
         {
             let first = *self.first_stamp.get_or_insert(stamp);
-            self.last_stamp = Some(stamp);
-            self.observed_duration = (stamp - first).to_std().unwrap_or_default();
+            if self.last_stamp.is_none_or(|prev| stamp >= prev) {
+                self.last_stamp = Some(stamp);
+                self.observed_duration = (stamp - first).to_std().unwrap_or_default();
+            }
         }
-        if matches!(kind, "SESSION_FAILED" | "CONVERSATION_FAILED" | "CANCELLED") {
-            self.phase = Phase::Failed;
-            return;
+
+        // 仅允许当前回合或更新步骤驱动阶段切换，避免旧回合记录覆盖新回合状态
+        let is_current_or_newer_turn =
+            step_index.is_none_or(|step| self.last_planner_step.is_none_or(|p| step >= p));
+
+        if matches!(kind, "SESSION_FAILED" | "CONVERSATION_FAILED") {
+            if is_current_or_newer_turn {
+                self.phase = Phase::Failed;
+                self.current_tool.clear();
+            }
+            return true;
+        }
+        if matches!(kind, "CANCELLED" | "CANCELED") {
+            if is_current_or_newer_turn {
+                self.mark_stopped(false);
+            }
+            return true;
         }
         if kind != "PLANNER_RESPONSE" {
-            return;
+            // 2. agy 真实日志将中断标记在 GENERIC / PLANNER_RESPONSE 的 `status: "CANCELED"` 字段中；
+            //    单个工具调用失败（GENERIC + status: ERROR）不代表子代理终止，不能误判为 Failed
+            if matches!(status_upper.as_str(), "CANCELED" | "CANCELLED") {
+                if is_current_or_newer_turn {
+                    self.mark_stopped(false);
+                }
+            } else if kind == "GENERIC"
+                && is_current_or_newer_turn
+                && ((matches!(status_upper.as_str(), "RUNNING" | "PENDING" | "IN_PROGRESS")
+                    && !self.phase.finished())
+                    || (matches!(status_upper.as_str(), "DONE" | "ERROR")
+                        && self.phase == Phase::Running))
+            {
+                self.last_activity = Instant::now();
+            }
+            return true;
         }
-        self.phase = Phase::Running;
-        // 2. 仅摘录明确发往父会话的回复，不展示思考、参数清单或逐步日志
-        self.last_activity = Instant::now();
-        if let Some(model) = row["model"].as_str() {
+
+        // 3. PLANNER_RESPONSE：先累加增量 token 与观测模型，再按状态与 tool_calls 决定阶段
+        if let Some(model) = row["model"].as_str()
+            && !model.is_empty()
+        {
             self.observed_model = model.into();
         }
-        self.tokens = self
-            .tokens
-            .saturating_add(row["output_tokens"].as_u64().unwrap_or(0));
+        self.tokens = self.tokens.saturating_add(token_delta);
+
+        if step_index.is_some_and(|step| self.last_planner_step.is_some_and(|p| step < p)) {
+            return true;
+        }
+        if let Some(step) = step_index {
+            self.last_planner_step = Some(step);
+        }
+
+        if matches!(status_upper.as_str(), "CANCELED" | "CANCELLED") {
+            self.mark_stopped(false);
+            return true;
+        }
+        if matches!(status_upper.as_str(), "ERROR" | "FAILED") || has_error {
+            self.phase = Phase::Failed;
+            self.current_tool.clear();
+            return true;
+        }
+
         self.current_tool.clear();
-        if let Some(calls) = row["tool_calls"]
-            .as_array()
-            .filter(|calls| !calls.is_empty())
-        {
+        if let Some(calls) = tool_calls {
+            self.phase = Phase::Running;
+            self.last_activity = Instant::now();
+            // 仅摘录明确发往父会话的回复，不展示思考、参数清单或逐步日志
             for call in calls {
                 let name = call["name"].as_str().unwrap_or("");
                 self.current_tool = name.to_string();
@@ -231,15 +385,18 @@ impl Agent {
                         .collect();
                 }
             }
-        } else if self.reported_to_parent
-            && row["status"] == "DONE"
-            && row["error"].is_null()
-            && row["content"]
-                .as_str()
-                .is_some_and(|text| !text.trim().is_empty())
-        {
-            self.phase = Phase::Completed;
+        } else if status_upper == "DONE" {
+            // 无 tool_calls 且 status == DONE 表示本轮执行已结束进入 idle，不再保持 Running
+            self.phase = if self.reported_to_parent || has_content {
+                Phase::Completed
+            } else {
+                Phase::Stopped
+            };
+        } else {
+            self.phase = Phase::Running;
+            self.last_activity = Instant::now();
         }
+        true
     }
 }
 
@@ -282,8 +439,29 @@ impl Tracker {
         }
     }
 
-    /// 【子代理】【接收启动事件】合并 `tool` 的更新；完成启动调用只代表已启动。
+    /// 【子代理】【接收工具事件】合并子代理启动、`manage_subagents` 管理操作、`swarm` 终止以及 `send_message` 唤醒事件。
     pub fn update(&mut self, tool: ToolSnapshot<'_>) {
+        if tool.name.eq_ignore_ascii_case("manage_subagents") {
+            self.handle_manage_subagents(tool);
+            return;
+        }
+        if tool.name.eq_ignore_ascii_case("send_message") {
+            self.handle_send_message_wakeup(tool);
+            return;
+        }
+        if tool.name.eq_ignore_ascii_case("swarm") {
+            let action = tool
+                .raw_input
+                .map(|value| field(value, &["action", "Action"]).to_ascii_lowercase())
+                .unwrap_or_default();
+            if action == "kill" {
+                self.handle_swarm_kill(tool);
+                return;
+            }
+            if matches!(action.as_str(), "status" | "models" | "title" | "model") {
+                return;
+            }
+        }
         if !is_subagent_family_tool(tool.name) {
             return;
         }
@@ -298,6 +476,7 @@ impl Tracker {
             .iter()
             .any(|agent| agent.entry_id == tool.entry_id)
         {
+            self.parent.saw_restart_stop = false;
             self.agents.push(Agent::new(&tool, launch.clone(), None));
         }
         for id in ids {
@@ -327,11 +506,152 @@ impl Tracker {
         {
             agent.launch = launch.clone();
             if matches!(agent.phase, Phase::Launching | Phase::Launched) {
-                agent.phase = match tool.status {
-                    "failed" | "error" | "cancelled" | "canceled" => Phase::Failed,
-                    "completed" | "succeeded" | "done" => Phase::Launched,
-                    _ => agent.phase,
+                agent.phase = if is_tool_failed(tool.status) {
+                    Phase::Failed
+                } else if is_tool_succeeded(tool.status) {
+                    Phase::Launched
+                } else {
+                    agent.phase
                 };
+            }
+        }
+    }
+
+    /// 处理 `manage_subagents` 的 `kill_all`、`kill` 与 `list` 完成事件，及时收敛已被终止或已空闲的子代理。
+    fn handle_manage_subagents(&mut self, tool: ToolSnapshot<'_>) {
+        if !is_tool_succeeded(tool.status) {
+            return;
+        }
+        let raw_input = tool.raw_input.unwrap_or(&Value::Null);
+        let action = field(raw_input, &["Action", "action"]).to_ascii_lowercase();
+        match action.as_str() {
+            "kill_all" => {
+                for agent in &mut self.agents {
+                    if agent.entry_id < tool.entry_id && !agent.phase.finished() {
+                        agent.mark_stopped(true);
+                    }
+                }
+            }
+            "kill" => {
+                let mut target_ids = session_id_list(
+                    raw_input,
+                    &["ConversationIds", "conversationIds", "conversation_ids"],
+                );
+                for id in child_ids(tool.output) {
+                    if !target_ids.contains(&id) {
+                        target_ids.push(id);
+                    }
+                }
+                if target_ids.is_empty() {
+                    return;
+                }
+                for agent in &mut self.agents {
+                    if agent.entry_id < tool.entry_id
+                        && !agent.phase.finished()
+                        && agent
+                            .id
+                            .as_ref()
+                            .is_some_and(|id| target_ids.contains(id))
+                    {
+                        agent.mark_stopped(true);
+                    }
+                }
+            }
+            "list" => {
+                let known_ids: Vec<&str> = self
+                    .agents
+                    .iter()
+                    .filter(|agent| agent.entry_id < tool.entry_id)
+                    .filter_map(|agent| agent.id.as_deref())
+                    .collect();
+                let report = parse_subagent_list(tool.output, &known_ids);
+                for agent in &mut self.agents {
+                    if agent.entry_id >= tool.entry_id || agent.phase.finished() {
+                        continue;
+                    }
+                    if let Some(id) = agent.id.as_deref() {
+                        if let Some(&state) = report.states.get(id) {
+                            match state {
+                                ReportedSubagentState::Running => {}
+                                ReportedSubagentState::Idle => agent.settle_idle(),
+                                ReportedSubagentState::Stopped => agent.mark_stopped(false),
+                                ReportedSubagentState::Failed => {
+                                    agent.phase = Phase::Failed;
+                                    agent.current_tool.clear();
+                                }
+                            }
+                        } else if report.complete_snapshot
+                            && agent.tool.eq_ignore_ascii_case("invoke_subagent")
+                        {
+                            agent.settle_idle();
+                        }
+                    } else if report.complete_snapshot
+                        && report.states.is_empty()
+                        && agent.tool.eq_ignore_ascii_case("invoke_subagent")
+                    {
+                        agent.mark_stopped(false);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// 处理 `swarm(action: "kill")` 完成事件，将对应的 swarm 子代理收敛为已停止。
+    fn handle_swarm_kill(&mut self, tool: ToolSnapshot<'_>) {
+        if !is_tool_succeeded(tool.status) {
+            return;
+        }
+        let raw_input = tool.raw_input.unwrap_or(&Value::Null);
+        let name = field(raw_input, &["name", "Name"]);
+        let target_ids = child_ids(tool.output);
+        if name.is_empty() && target_ids.is_empty() {
+            return;
+        }
+        let prefix = format!("{name}-");
+        for agent in &mut self.agents {
+            if agent.entry_id >= tool.entry_id
+                || !agent.tool.eq_ignore_ascii_case("swarm")
+                || agent.phase.finished()
+            {
+                continue;
+            }
+            let id_matched = agent
+                .id
+                .as_ref()
+                .is_some_and(|id| target_ids.contains(id));
+            let name_matched = !name.is_empty()
+                && (agent.launch.role == name || agent.launch.role.starts_with(&prefix));
+            if id_matched || name_matched {
+                agent.mark_stopped(true);
+            }
+        }
+    }
+
+    /// 父会话通过 `send_message` 唤醒此前已空闲的子代理时，重新开启本地日志观察。
+    fn handle_send_message_wakeup(&mut self, tool: ToolSnapshot<'_>) {
+        if is_tool_failed(tool.status) {
+            return;
+        }
+        let recipient = tool
+            .raw_input
+            .map(|value| field(value, &["Recipient", "recipient"]))
+            .unwrap_or_default();
+        if recipient.is_empty() {
+            return;
+        }
+        for agent in &mut self.agents {
+            if agent.id.as_deref() == Some(recipient.as_str())
+                && agent.entry_id < tool.entry_id
+                && !agent.killed_by_parent
+                && agent.phase.finished()
+                && agent.last_wakeup_entry_id != Some(tool.entry_id)
+            {
+                agent.last_wakeup_entry_id = Some(tool.entry_id);
+                agent.phase = Phase::Launched;
+                agent.reported_to_parent = false;
+                agent.current_tool.clear();
+                agent.last_activity = Instant::now();
             }
         }
     }
@@ -341,11 +661,9 @@ impl Tracker {
         self.root.is_some() && self.agents.iter().any(Self::watch_agent)
     }
 
-    /// 返回 `agent` 是否需要轮询；已知正在运行的任务不受启动等待时限影响。
+    /// 返回 `agent` 是否仍需轮询（未到终态的本地子代理在 `poll()` 内按规则观测或超时收敛）。
     fn watch_agent(agent: &Agent) -> bool {
         !agent.phase.finished()
-            && (agent.phase == Phase::Running
-                || agent.last_activity.elapsed() < Duration::from_secs(90))
     }
 
     /// 【子代理】【恢复会话结算】历史会话加载完成后一次性追平父/子日志，并将无实时运行证据的历史子代理收敛为终态，
@@ -357,10 +675,11 @@ impl Tracker {
         const LOAD_READ_CAP: u64 = 16 * 1024 * 1024;
         // 1. 若具备本地日志目录与父会话 ID，立即追平父日志与全部已关联子日志以恢复真实的已完成/失败状态
         if let Some((root, pid)) = self.root.as_deref().zip(parent_id) {
-            self.parent
+            let _ = self
+                .parent
                 .reconcile_with_cap(root, pid, &mut self.agents, LOAD_READ_CAP);
             for agent in &mut self.agents {
-                if agent.phase.finished() {
+                if agent.killed_by_parent || agent.phase == Phase::Failed {
                     continue;
                 }
                 if let Some(id) = agent.id.clone()
@@ -383,7 +702,7 @@ impl Tracker {
             }
             match agent.phase {
                 Phase::Launching | Phase::Launched => {
-                    agent.phase = Phase::Stopped;
+                    agent.mark_stopped(false);
                 }
                 Phase::Running => {
                     let is_stale = saw_restart_stop
@@ -393,11 +712,7 @@ impl Tracker {
                                 > chrono::Duration::seconds(60)
                         });
                     if is_stale {
-                        agent.phase = if agent.reported_to_parent {
-                            Phase::Completed
-                        } else {
-                            Phase::Stopped
-                        };
+                        agent.settle_idle();
                     }
                 }
                 Phase::Completed | Phase::Stopped | Phase::Failed => {}
@@ -419,13 +734,18 @@ impl Tracker {
         }
         self.last_poll = Some(Instant::now());
         let mut changed = false;
-        // 1. ACP 回放可能只有入参；仅在能唯一对应启动请求时才从父日志补齐标识
-        if self
-            .agents
-            .iter()
-            .any(|agent| agent.id.is_none() && Self::watch_agent(agent))
-        {
-            changed |= self.parent.reconcile(root, parent_id, &mut self.agents);
+        // 1. 只要仍有活跃子代理，就持续轻量监听父日志，既可补齐缺失 ID 也能实时感知服务端重启停止通知
+        if self.agents.iter().any(Self::watch_agent) {
+            let outcome = self.parent.reconcile(root, parent_id, &mut self.agents);
+            changed |= outcome.changed;
+            if outcome.restart_stopped_now {
+                for agent in &mut self.agents {
+                    if !agent.phase.finished() {
+                        agent.settle_idle();
+                        changed = true;
+                    }
+                }
+            }
         }
         // 2. 每个节拍最多读取八个子日志，避免大量并发任务阻塞输入
         let count = self.agents.len();
@@ -439,9 +759,14 @@ impl Tracker {
                 && id != parent_id
             {
                 for record in agent.cursor.read(root, id) {
-                    agent.observe(&record, parent_id);
-                    changed = true;
+                    changed |= agent.observe(&record, parent_id);
                 }
+            }
+            if matches!(agent.phase, Phase::Launching | Phase::Launched)
+                && agent.last_activity.elapsed() >= LAUNCH_IDLE_TIMEOUT
+            {
+                agent.mark_stopped(false);
+                changed = true;
             }
         }
         changed

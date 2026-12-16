@@ -1,5 +1,7 @@
 //! 从 ACP 启动工具的入参与返回值提取展示字段，不采用后端指定的任意文件路径。
 
+use std::collections::HashMap;
+
 use serde_json::Value;
 
 use crate::paths::{is_safe_session_id, parse_file_uri};
@@ -97,4 +99,228 @@ fn collect_ids(value: &Value, ids: &mut Vec<String>) {
         }
         _ => {}
     }
+}
+
+/// 从 `args` 提取合法的会话 ID 列表（兼容数组、双重编码 JSON 数组与单字符串字段）。
+pub(super) fn session_id_list(args: &Value, keys: &[&str]) -> Vec<String> {
+    let mut ids = Vec::new();
+    let push_id = |raw: &str, ids: &mut Vec<String>| {
+        let decoded = serde_json::from_str::<String>(raw).unwrap_or_else(|_| raw.to_owned());
+        let id = decoded.trim();
+        if is_safe_session_id(id) && !ids.iter().any(|seen| seen == id) {
+            ids.push(id.to_owned());
+        }
+    };
+    for key in keys {
+        match &args[*key] {
+            Value::Array(items) => {
+                for item in items {
+                    if let Some(raw) = item.as_str() {
+                        push_id(raw, &mut ids);
+                    }
+                }
+            }
+            Value::String(raw) => {
+                let decoded =
+                    serde_json::from_str::<String>(raw).unwrap_or_else(|_| raw.to_owned());
+                if let Ok(Value::Array(items)) = serde_json::from_str::<Value>(decoded.trim()) {
+                    for item in items {
+                        if let Some(s) = item.as_str() {
+                            push_id(s, &mut ids);
+                        }
+                    }
+                } else {
+                    push_id(&decoded, &mut ids);
+                }
+            }
+            _ => {}
+        }
+    }
+    ids
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ReportedSubagentState {
+    Running,
+    Idle,
+    Stopped,
+    Failed,
+}
+
+#[derive(Debug, Default)]
+pub(super) struct SubagentListReport {
+    /// 是否确认返回内容构成一份完整的直接子代理活跃清单（结构化数组或明确声明「无活跃子代理」）。
+    pub complete_snapshot: bool,
+    /// 从清单中解析出的各子代理状态。
+    pub states: HashMap<String, ReportedSubagentState>,
+}
+
+/// 【子代理】【解析清单】从 `manage_subagents(Action: "list")` 返回文本中解析活跃状态，兼容 JSON 与常见纯文本格式。
+pub(super) fn parse_subagent_list(output: &str, known_ids: &[&str]) -> SubagentListReport {
+    let mut report = SubagentListReport::default();
+    let mut rest = output;
+    while let Some(start) = rest.find(['{', '[']) {
+        rest = &rest[start..];
+        let mut stream = serde_json::Deserializer::from_str(rest).into_iter::<Value>();
+        if let Some(Ok(value)) = stream.next() {
+            collect_list_value(&value, &mut report);
+            rest = &rest[stream.byte_offset()..];
+        } else {
+            rest = &rest[1..];
+        }
+    }
+    if report.complete_snapshot || !report.states.is_empty() {
+        return report;
+    }
+
+    let lower = output.to_ascii_lowercase();
+    if [
+        "no active subagent",
+        "no direct subagent",
+        "no running subagent",
+        "no subagents",
+        "active subagents: none",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle))
+    {
+        report.complete_snapshot = true;
+        return report;
+    }
+
+    for line in output.lines() {
+        let mut matched: Option<&str> = None;
+        let mut multiple = false;
+        for &id in known_ids {
+            if !id.is_empty() && line.contains(id) {
+                if matched.is_some() {
+                    multiple = true;
+                    break;
+                }
+                matched = Some(id);
+            }
+        }
+        if multiple {
+            continue;
+        }
+        let Some(id) = matched else {
+            continue;
+        };
+        let without_id = line.replace(id, " ");
+        if let Some(state) = classify_state_line(&without_id) {
+            report.states.insert(id.to_owned(), state);
+        }
+    }
+    report
+}
+
+fn collect_list_value(value: &Value, report: &mut SubagentListReport) {
+    match value {
+        Value::Array(items) => {
+            if items.is_empty() {
+                report.complete_snapshot = true;
+                return;
+            }
+            let mut saw_entry = false;
+            for item in items {
+                saw_entry |= collect_list_entry(item, report);
+            }
+            if saw_entry {
+                report.complete_snapshot = true;
+            }
+        }
+        Value::Object(map) => {
+            for key in [
+                "subagents",
+                "agents",
+                "directSubagents",
+                "direct_subagents",
+                "items",
+            ] {
+                if let Some(Value::Array(items)) = map.get(key) {
+                    if items.is_empty() {
+                        report.complete_snapshot = true;
+                    } else {
+                        let mut saw_entry = false;
+                        for item in items {
+                            saw_entry |= collect_list_entry(item, report);
+                        }
+                        if saw_entry {
+                            report.complete_snapshot = true;
+                        }
+                    }
+                }
+            }
+            let _ = collect_list_entry(value, report);
+        }
+        _ => {}
+    }
+}
+
+fn collect_list_entry(value: &Value, report: &mut SubagentListReport) -> bool {
+    let Value::Object(_) = value else {
+        return false;
+    };
+    let id = field(value, &["conversationId", "conversation_id", "id"]);
+    if !is_safe_session_id(&id) {
+        return false;
+    }
+    let raw_state = field(
+        value,
+        &["liveState", "live_state", "state", "status", "phase"],
+    );
+    if let Some(state) = parse_reported_state(&raw_state) {
+        report.states.insert(id, state);
+    }
+    true
+}
+
+fn parse_reported_state(raw: &str) -> Option<ReportedSubagentState> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "running" | "working" | "active" | "in_progress" | "in-progress" | "starting"
+        | "launching" | "busy" => Some(ReportedSubagentState::Running),
+        "idle" | "waiting" | "done" | "completed" | "finished" | "ready" => {
+            Some(ReportedSubagentState::Idle)
+        }
+        "stopped" | "killed" | "canceled" | "cancelled" | "terminated" | "exited" => {
+            Some(ReportedSubagentState::Stopped)
+        }
+        "failed" | "error" | "crashed" => Some(ReportedSubagentState::Failed),
+        _ => None,
+    }
+}
+
+fn classify_state_line(line: &str) -> Option<ReportedSubagentState> {
+    let tokens: Vec<String> = line
+        .split(|c: char| !c.is_ascii_alphanumeric() && c != '_' && c != '-')
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_ascii_lowercase())
+        .collect();
+    if tokens
+        .iter()
+        .any(|t| matches!(t.as_str(), "running" | "working" | "in_progress" | "starting" | "launching" | "busy"))
+    {
+        return Some(ReportedSubagentState::Running);
+    }
+    if tokens
+        .iter()
+        .any(|t| matches!(t.as_str(), "failed" | "error" | "crashed"))
+    {
+        return Some(ReportedSubagentState::Failed);
+    }
+    if tokens.iter().any(|t| {
+        matches!(
+            t.as_str(),
+            "killed" | "stopped" | "canceled" | "cancelled" | "terminated" | "exited"
+        )
+    }) {
+        return Some(ReportedSubagentState::Stopped);
+    }
+    if tokens
+        .iter()
+        .any(|t| matches!(t.as_str(), "idle" | "waiting" | "done" | "completed" | "finished"))
+    {
+        return Some(ReportedSubagentState::Idle);
+    }
+    None
 }

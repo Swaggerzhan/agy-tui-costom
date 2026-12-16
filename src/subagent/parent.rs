@@ -3,7 +3,7 @@
 use std::collections::VecDeque;
 use std::path::Path;
 
-use super::{Agent, Cursor, Launch, child_ids, is_subagent_family_tool};
+use super::{Agent, Cursor, Launch, child_ids};
 
 #[derive(Default)]
 pub(super) struct ParentLog {
@@ -14,9 +14,17 @@ pub(super) struct ParentLog {
     pub saw_restart_stop: bool,
 }
 
+#[derive(Clone, Copy, Debug, Default)]
+pub(super) struct ReconcileOutcome {
+    /// 任一子代理标识或重启终止状态发生变化时为 `true`
+    pub changed: bool,
+    /// 本次增量读取过程中是否新观测到服务端「全部子代理已停止」通知（且之后未有新的启动调用）
+    pub restart_stopped_now: bool,
+}
+
 impl ParentLog {
-    /// 【子代理】【关联父日志】在 `root` 增量读取 `parent` 新记录，为匹配的 `agents` 补齐会话标识。
-    pub fn reconcile(&mut self, root: &Path, parent: &str, agents: &mut [Agent]) -> bool {
+    /// 【子代理】【关联父日志】在 `root` 增量读取 `parent` 新记录，为匹配的 `agents` 补齐会话标识并感知服务端重启停止通知。
+    pub fn reconcile(&mut self, root: &Path, parent: &str, agents: &mut [Agent]) -> ReconcileOutcome {
         self.reconcile_with_cap(root, parent, agents, 128 * 1024)
     }
 
@@ -29,14 +37,15 @@ impl ParentLog {
     /// - `max_bytes`: 本次读取最大字节上限
     ///
     /// 返回:
-    /// - 任一子代理标识或重启终止标志发生变更时返回 `true`
+    /// - 本次读取的变更与重启停止信号摘要
     pub fn reconcile_with_cap(
         &mut self,
         root: &Path,
         parent: &str,
         agents: &mut [Agent],
         max_bytes: u64,
-    ) -> bool {
+    ) -> ReconcileOutcome {
+        let mut restart_stopped_now = false;
         for row in self.cursor.read_bounded(root, parent, max_bytes) {
             match row["type"].as_str() {
                 Some("PLANNER_RESPONSE") => {
@@ -44,8 +53,9 @@ impl ParentLog {
                     if let Some(calls) = row["tool_calls"].as_array() {
                         for call in calls {
                             let name = call["name"].as_str().unwrap_or("");
-                            if is_subagent_family_tool(name) {
+                            if super::is_subagent_launch_call(name, Some(&call["args"])) {
                                 self.saw_restart_stop = false;
+                                restart_stopped_now = false;
                                 self.pending
                                     .push_back((name.into(), Launch::from_args(&call["args"])));
                             }
@@ -57,6 +67,7 @@ impl ParentLog {
                     if content.contains("All your subagents and background tasks have been stopped")
                     {
                         self.saw_restart_stop = true;
+                        restart_stopped_now = true;
                     }
                     if let Some((_, result)) = content.split_once("Created the following subagent:")
                         && let Some((name, launch)) = self.pending.pop_front()
@@ -71,7 +82,7 @@ impl ParentLog {
                 _ => {}
             }
         }
-        let mut changed = false;
+        let mut changed = restart_stopped_now;
         for index in 0..agents.len() {
             let agent = &agents[index];
             if agent.id.is_some() {
@@ -100,6 +111,9 @@ impl ParentLog {
                 changed = true;
             }
         }
-        changed
+        ReconcileOutcome {
+            changed,
+            restart_stopped_now,
+        }
     }
 }
