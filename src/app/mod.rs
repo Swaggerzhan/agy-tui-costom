@@ -79,6 +79,12 @@ pub struct UserPrefs {
     pub thought_level: Option<String>,
     #[serde(default)]
     pub wechat_enabled: bool,
+    /// 侧边栏 MCP 区块是否折叠（默认 `false`，即展开）
+    #[serde(default)]
+    pub sidebar_mcp_collapsed: bool,
+    /// 侧边栏 Skills 区块是否折叠（默认 `false`，即展开）
+    #[serde(default)]
+    pub sidebar_skills_collapsed: bool,
 }
 
 fn default_theme_id() -> String {
@@ -101,6 +107,8 @@ impl Default for UserPrefs {
             todos_compact: true,
             thought_level: None,
             wechat_enabled: false,
+            sidebar_mcp_collapsed: false,
+            sidebar_skills_collapsed: false,
         }
     }
 }
@@ -235,6 +243,11 @@ pub struct App {
     pub background: BackgroundTracker,
     pub subagents: crate::subagent::Tracker,
     pub quota: crate::quota::QuotaTracker,
+    pub capabilities: crate::capabilities::CapabilitiesCache,
+    /// 侧边栏 MCP 区块是否折叠（持久化偏好，默认 `false` 展开）
+    pub sidebar_mcp_collapsed: bool,
+    /// 侧边栏 Skills 区块是否折叠（持久化偏好，默认 `false` 展开）
+    pub sidebar_skills_collapsed: bool,
     pub todo_call_ids: HashSet<String>,
     pub todo_bar_expanded: bool,
     /// 思考块默认是否收起为单行（持久化偏好）
@@ -252,6 +265,7 @@ pub struct App {
     pub next_prompt_id: u64,
     pub async_turn_last_event: Option<Instant>,
     pub async_turn_saw_usage: bool,
+    pub(super) pending_compact_summary: Option<queue::PendingCompactSummary>,
     pub connecting: bool,
     pub scroll: usize,
     pub sidebar_scroll: usize,
@@ -326,6 +340,9 @@ impl App {
             background: BackgroundTracker::default(),
             subagents: Default::default(),
             quota: crate::quota::QuotaTracker::new(),
+            capabilities: crate::capabilities::CapabilitiesCache::new(),
+            sidebar_mcp_collapsed: false,
+            sidebar_skills_collapsed: false,
             todo_call_ids: HashSet::new(),
             todo_bar_expanded: false,
             thought_compact: false,
@@ -339,6 +356,7 @@ impl App {
             next_prompt_id: 1,
             async_turn_last_event: None,
             async_turn_saw_usage: false,
+            pending_compact_summary: None,
             connecting: !demo,
             scroll: 0,
             sidebar_scroll: 0,
@@ -401,6 +419,34 @@ impl App {
 
     pub fn handle_quota_event(&mut self, ev: crate::quota::QuotaEvent) {
         self.quota.handle_event(ev);
+    }
+
+    /// 切换侧边栏 MCP 区块的展开/折叠状态并持久化用户偏好。
+    pub(super) fn toggle_sidebar_mcp(&mut self) {
+        self.sidebar_mcp_collapsed = !self.sidebar_mcp_collapsed;
+        if !self.sidebar_mcp_collapsed {
+            self.capabilities.refresh_if_stale(&self.cwd);
+        }
+        self.save_prefs();
+    }
+
+    /// 切换侧边栏 Skills 区块的展开/折叠状态并持久化用户偏好。
+    pub(super) fn toggle_sidebar_skills(&mut self) {
+        self.sidebar_skills_collapsed = !self.sidebar_skills_collapsed;
+        if !self.sidebar_skills_collapsed {
+            self.capabilities.refresh_if_stale(&self.cwd);
+        }
+        self.save_prefs();
+    }
+
+    /// 点击侧边栏 Skill 条目时将 `#<name> ` 插入输入框光标处，便于直接调用。
+    pub(super) fn insert_sidebar_skill(&mut self, name: &str) {
+        let token = format!("#{name} ");
+        let before = self.editor.text_before_cursor();
+        if !before.is_empty() && !before.ends_with(char::is_whitespace) {
+            self.editor.insert_char(' ');
+        }
+        self.editor.insert_str(&token);
     }
 
     pub(super) fn refresh_quota_manual(&mut self) {
@@ -471,6 +517,9 @@ impl App {
             };
             consider(limit.saturating_sub(last_ev.elapsed()));
         }
+        if let Some(pending) = &self.pending_compact_summary {
+            consider(pending.next_poll_at.saturating_duration_since(Instant::now()));
+        }
         if let Some(bg_delay) = self.next_parallel_timer_delay() {
             consider(bg_delay);
         }
@@ -489,6 +538,14 @@ impl App {
     /// - 状态发生变化（需要重绘一帧）时返回 `true`
     pub fn tick_timers(&mut self) -> bool {
         let mut changed = !self.connecting && self.subagents.poll(self.transcript.session_id.as_deref());
+        if queue::poll_pending_compact_summary(
+            &mut self.pending_compact_summary,
+            &mut self.transcript,
+            self.subagents.local_root(),
+            Instant::now(),
+        ) {
+            changed = true;
+        }
         changed |= self.tick_parallel_session_timers();
         changed |= self.tick_worker_timers();
         if self.quota.maybe_refresh(crate::quota::QuotaRefreshReason::Periodic) {
@@ -566,6 +623,7 @@ impl App {
         self.transcript.finish_turn(&label, "end_turn", None);
         self.notify_wechat_turn_finished();
         self.quota.maybe_refresh(crate::quota::QuotaRefreshReason::TurnFinished);
+        self.capabilities.refresh_if_stale(&self.cwd);
         self.sync_wechat_state();
         self.flush_next_queued_message();
     }
@@ -635,6 +693,29 @@ impl App {
             .unwrap_or_else(|| self.current_mode.clone())
     }
 
+    /// 返回面向 `/` 补全菜单与 `Ctrl+P` 命令面板的远端斜杠命令列表；
+    /// 若后端尚未广播 `compact`（如 `--resume` 冷恢复或切会话竞态），自动保底保留 `/compact`。
+    pub(super) fn effective_remote_commands(&self) -> std::borrow::Cow<'_, [SlashCommandInfo]> {
+        let has_compact = self.available_commands.iter().any(|cmd| {
+            cmd.name
+                .trim()
+                .trim_start_matches('/')
+                .eq_ignore_ascii_case("compact")
+        });
+        if has_compact {
+            return std::borrow::Cow::Borrowed(&self.available_commands);
+        }
+        let mut cmds = Vec::with_capacity(self.available_commands.len() + 1);
+        cmds.extend(self.available_commands.iter().cloned());
+        cmds.push(SlashCommandInfo {
+            name: "compact".into(),
+            description: self
+                .tr("压缩当前会话上下文", "Compact conversation context")
+                .into(),
+        });
+        std::borrow::Cow::Owned(cmds)
+    }
+
     /// 计算当前光标位置应展示的统一补全菜单（`/` 命令、`#` Skills、`@` 文件）。
     ///
     /// 返回:
@@ -648,12 +729,13 @@ impl App {
             self.completion_dismissed_text = None;
         }
         let before = self.editor.text_before_cursor().to_string();
+        let remote_cmds = self.effective_remote_commands().into_owned();
         self.completion_cache.build_menu(
             &self.cwd,
             &full,
             &before,
             local_commands(self.tool_labels),
-            &self.available_commands,
+            &remote_cmds,
         )
     }
 
@@ -732,6 +814,9 @@ impl App {
             background_tasks: &background_tasks,
             subagents: &self.subagents.agents,
             quota: &self.quota,
+            capabilities: &self.capabilities,
+            sidebar_mcp_collapsed: self.sidebar_mcp_collapsed,
+            sidebar_skills_collapsed: self.sidebar_skills_collapsed,
             recent_sessions: &self.recent_sessions,
             sidebar_workers: &sidebar_workers,
             sidebar_sessions: &sidebar_sessions,
@@ -776,6 +861,8 @@ impl App {
             todos_compact: self.todos_compact,
             thought_level: self.preferred_thought_level.clone(),
             wechat_enabled: self.wechat.persisted_enabled,
+            sidebar_mcp_collapsed: self.sidebar_mcp_collapsed,
+            sidebar_skills_collapsed: self.sidebar_skills_collapsed,
         };
         prefs.save();
     }

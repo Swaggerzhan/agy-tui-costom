@@ -59,6 +59,10 @@ impl App {
             AcpEvent::SessionsListed(_) => {}
             AcpEvent::Update { update, .. } => {
                 self.record_worker_update_telemetry(&slot_key, is_fg, &update);
+                // 独立 Worker 的命令广播不得覆盖主后端的 `available_commands`
+                if matches!(update, SessionUpdate::AvailableCommands(_)) {
+                    return;
+                }
                 if is_fg {
                     self.handle_session_update(update);
                 } else if let Some(slot) = self.parallel_sessions.get_mut(&slot_key) {

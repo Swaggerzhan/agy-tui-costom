@@ -154,6 +154,7 @@ pub struct SessionSlot {
     pub in_flight_prompts: Vec<InFlightPrompt>,
     pub async_turn_last_event: Option<Instant>,
     pub async_turn_saw_usage: bool,
+    pub(super) pending_compact_summary: Option<super::queue::PendingCompactSummary>,
     pub connecting: bool,
     pub pending_resume: Option<String>,
     pub scroll: usize,
@@ -473,11 +474,11 @@ impl SessionSlot {
                 let range = self
                     .transcript
                     .apply_post_compact_context(prompt.pre_compact_context, usage);
-                super::queue::attach_compact_result_to_transcript(
+                self.pending_compact_summary = super::queue::attach_compact_result_to_transcript(
                     &mut self.transcript,
                     self.subagents.local_root(),
                     Some(self.session_id.as_str()),
-                    prompt.pre_compact_log_offset,
+                    prompt.pre_compact_log_offsets,
                     range,
                     tool_labels,
                 );
@@ -546,6 +547,14 @@ impl SessionSlot {
     /// 推进后台会话的子代理轮询与异步续答静默收尾计时。
     pub(super) fn tick_timers(&mut self) -> (bool, Option<QueuedMessage>) {
         let mut changed = !self.connecting && self.subagents.poll(Some(&self.session_id));
+        if super::queue::poll_pending_compact_summary(
+            &mut self.pending_compact_summary,
+            &mut self.transcript,
+            self.subagents.local_root(),
+            Instant::now(),
+        ) {
+            changed = true;
+        }
         if let Some(last_ev) = self.async_turn_last_event
             && !self.busy
             && !self.background.has_foreground_tool()
@@ -570,6 +579,10 @@ impl SessionSlot {
     }
 
     pub(super) fn next_timer_delay(&self) -> Option<Duration> {
+        let mut min_delay: Option<Duration> = None;
+        if let Some(pending) = &self.pending_compact_summary {
+            min_delay = Some(pending.next_poll_at.saturating_duration_since(Instant::now()));
+        }
         if let Some(last_ev) = self.async_turn_last_event
             && !self.busy
             && !self.background.has_foreground_tool()
@@ -579,9 +592,13 @@ impl SessionSlot {
             } else {
                 Duration::from_millis(1500)
             };
-            return Some(limit.saturating_sub(last_ev.elapsed()));
+            let rem = limit.saturating_sub(last_ev.elapsed());
+            min_delay = Some(match min_delay {
+                Some(cur) => cur.min(rem),
+                None => rem,
+            });
         }
-        None
+        min_delay
     }
 }
 

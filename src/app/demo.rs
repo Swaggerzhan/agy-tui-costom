@@ -62,6 +62,15 @@ impl App {
             ],
         });
 
+        self.capabilities.set_snapshot(
+            vec!["tavily".into()],
+            vec![
+                "commit".into(),
+                "design-doc".into(),
+                "system-views".into(),
+            ],
+        );
+
         let now = chrono::Local::now();
         self.recent_sessions = vec![
             SessionSummary {

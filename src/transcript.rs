@@ -314,11 +314,24 @@ impl Transcript {
         if let Some(last) = self.entries.last_mut()
             && let EntryKind::User { images } = &mut last.kind
         {
-            if !chunk.is_empty() {
-                last.text.push_str(chunk);
+            // `session/load` 回放中 `/compact` 无助手回复，下一条用户消息的 `user_message_chunk`
+            // 会紧随其后到达；若不拆分会被拼成 `/compact下一条消息` 且丢失压缩摘要挂载位。
+            let prev_is_compact = last
+                .text
+                .trim()
+                .strip_prefix('/')
+                .and_then(|rest| rest.split_whitespace().next())
+                .is_some_and(|cmd| cmd.eq_ignore_ascii_case("compact"));
+            let starts_new_after_compact = prev_is_compact
+                && (!new_images.is_empty()
+                    || (!chunk.is_empty() && !chunk.starts_with(char::is_whitespace)));
+            if !starts_new_after_compact {
+                if !chunk.is_empty() {
+                    last.text.push_str(chunk);
+                }
+                format::merge_user_chunk_images(&last.text, images, new_images);
+                return;
             }
-            format::merge_user_chunk_images(&last.text, images, new_images);
-            return;
         }
         let id = self.alloc_id();
         let mut images = Vec::new();
@@ -381,6 +394,21 @@ impl Transcript {
             text: chunk.to_string(),
             kind: EntryKind::Assistant { done_line: None },
         });
+    }
+
+    /// 在指定位置插入一条助手条目（用于恢复历史会话时回填 `/compact` 压缩摘要）。
+    pub fn insert_assistant_at(&mut self, index: usize, text: String) -> u64 {
+        let id = self.alloc_id();
+        let pos = index.min(self.entries.len());
+        self.entries.insert(
+            pos,
+            Entry {
+                id,
+                text,
+                kind: EntryKind::Assistant { done_line: None },
+            },
+        );
+        id
     }
 
     /// 向指定工具条目追加解析出的图片附件（自动去重）。
@@ -491,7 +519,7 @@ impl Transcript {
         if let Some(latency) = ttft
             && latency >= Duration::from_millis(1)
         {
-            parts.push(format!("首字 {}", format_latency(latency)));
+            parts.push(format!("First Token {}", format_latency(latency)));
         }
         // 2. Token 生成速度：多流式块扣除首字等待时间，单块回退总耗时，避免分母过小失真
         if let Some(u) = usage {
@@ -528,7 +556,7 @@ impl Transcript {
             parts.push(ctx);
         }
         if stop_reason == "cancelled" {
-            parts.push("已中断".into());
+            parts.push("Cancelled".into());
         }
         let meta = format!("▣ {}", parts.join(" · "));
 

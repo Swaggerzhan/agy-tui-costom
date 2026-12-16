@@ -4,6 +4,7 @@
 mod acp;
 mod app;
 mod background;
+mod capabilities;
 mod clipboard;
 #[cfg(all(unix, not(target_os = "macos")))]
 mod clipboard_unix;
@@ -190,7 +191,12 @@ async fn main() -> Result<()> {
         .and_then(ToolLabelStyle::parse)
         .unwrap_or(prefs.tool_labels);
     app.apply_display_prefs(prefs.thought_compact, prefs.todos_compact);
+    app.sidebar_mcp_collapsed = prefs.sidebar_mcp_collapsed;
+    app.sidebar_skills_collapsed = prefs.sidebar_skills_collapsed;
     app.preferred_thought_level = prefs.thought_level.clone();
+    if !cli.demo {
+        app.capabilities.enable(&app.cwd);
+    }
     if local_agy && let Some(root) = paths::agy_brain_dir() { app.subagents.enable_local(root); }
 
     let (quota_tx, mut quota_rx) = mpsc::unbounded_channel::<QuotaEvent>();

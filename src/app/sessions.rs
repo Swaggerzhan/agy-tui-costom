@@ -130,6 +130,7 @@ impl App {
             in_flight_prompts: std::mem::take(&mut self.in_flight_prompts),
             async_turn_last_event: self.async_turn_last_event.take(),
             async_turn_saw_usage: std::mem::take(&mut self.async_turn_saw_usage),
+            pending_compact_summary: self.pending_compact_summary.take(),
             connecting: std::mem::take(&mut self.connecting),
             pending_resume: self.pending_resume.take(),
             scroll: std::mem::take(&mut self.scroll),
@@ -171,6 +172,7 @@ impl App {
         self.in_flight_prompts = slot.in_flight_prompts;
         self.async_turn_last_event = slot.async_turn_last_event;
         self.async_turn_saw_usage = slot.async_turn_saw_usage;
+        self.pending_compact_summary = slot.pending_compact_summary;
         self.connecting = slot.connecting;
         self.pending_resume = slot.pending_resume;
         self.scroll = slot.scroll;
@@ -193,6 +195,7 @@ impl App {
         self.md_cache = MdCache::new();
         self.git_branch_cache = None;
         self.completion_cache.invalidate();
+        self.capabilities.refresh_if_stale(&self.cwd);
         self.completion_dismissed_text = None;
         self.selection = None;
         self.dragging = false;
@@ -278,6 +281,7 @@ impl App {
         self.elicitation = None;
         self.async_turn_last_event = None;
         self.async_turn_saw_usage = false;
+        self.pending_compact_summary = None;
         self.pending_images.clear();
         self.image_seq = 0;
         self.queued_messages.clear();
@@ -473,13 +477,13 @@ impl App {
         };
         let is_compact = super::queue::is_compact_prompt(&prompt_text);
         let pre_compact_context = slot.transcript.context_used;
-        let pre_compact_log_offset = if is_compact {
-            super::queue::compact_log_offset_for_session(
+        let pre_compact_log_offsets = if is_compact {
+            super::queue::compact_log_offsets_for_session(
                 slot.subagents.local_root(),
                 &acp_session_id,
             )
         } else {
-            0
+            super::queue::CompactLogOffsets::default()
         };
         slot.in_flight_prompts.push(InFlightPrompt {
             id: prompt_id,
@@ -488,7 +492,7 @@ impl App {
             was_concurrent,
             is_compact,
             pre_compact_context,
-            pre_compact_log_offset,
+            pre_compact_log_offsets,
         });
         slot.busy = true;
         slot.has_unread_done = false;

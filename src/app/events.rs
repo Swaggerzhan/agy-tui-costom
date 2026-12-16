@@ -75,6 +75,12 @@ impl App {
                 }
                 if is_load {
                     self.subagents.on_session_loaded(Some(&session_id));
+                    super::queue::backfill_compact_summaries_on_load(
+                        &mut self.transcript,
+                        self.subagents.local_root(),
+                        &session_id,
+                        self.tool_labels,
+                    );
                     let msg = if self.tool_labels.is_en() {
                         format!("Resumed session #{}", short_id(&session_id))
                     } else {
@@ -106,6 +112,13 @@ impl App {
                 self.on_wechat_sessions_listed();
             }
             AcpEvent::Update { session_id, update } => {
+                // 0. 斜杠命令列表属于主后端全局能力：避免在会话切换/后台路由/加载期被丢弃，也不允许空推清空缓存
+                if let SessionUpdate::AvailableCommands(cmds) = update {
+                    if !cmds.is_empty() {
+                        self.available_commands = cmds;
+                    }
+                    return;
+                }
                 // 1. 若属于后台并行会话池中的会话，原地推进其独立状态，不污染当前前台
                 if !session_id.is_empty()
                     && self.transcript.session_id.as_deref() != Some(session_id.as_str())
@@ -162,6 +175,7 @@ impl App {
             } => {
                 self.quota
                     .maybe_refresh(crate::quota::QuotaRefreshReason::TurnFinished);
+                self.capabilities.refresh_if_stale(&self.cwd);
                 if self.route_background_prompt_finished(prompt_id, &stop_reason, usage.as_ref()) {
                     return;
                 }
@@ -205,6 +219,7 @@ impl App {
                     self.busy = false;
                     self.async_turn_last_event = None;
                     self.async_turn_saw_usage = false;
+                    self.pending_compact_summary = None;
                     self.permission = None;
                     self.elicitation = None;
                     self.background.clear();
@@ -387,7 +402,9 @@ impl App {
                 self.transcript.update_plan(items);
             }
             SessionUpdate::AvailableCommands(cmds) => {
-                self.available_commands = cmds;
+                if !cmds.is_empty() {
+                    self.available_commands = cmds;
+                }
             }
             SessionUpdate::ConfigOptions(opts) => {
                 if !opts.is_empty() {

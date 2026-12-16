@@ -554,7 +554,7 @@ fn top_right_more_modal_hover_scrollbar_sidebar_i18n_and_partial_read_failure() 
         "sidebar should show compact workspace identity:\n{text}"
     );
     assert!(
-        text.contains("▰▱▱▱▱▱ 12k/100k(12.0%,Σ33%)"),
+        text.contains("▰▱▱▱▱▱▱▱▱▱▱▱ 12k/100k(12.0%,Σ33%)"),
         "chat footer should show context progress bar:\n{text}"
     );
 

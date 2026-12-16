@@ -1,5 +1,8 @@
 //! 运行中用户输入的消息队列与并发插话（steer）调度逻辑。
 
+use std::path::Path;
+use std::time::{Duration, Instant};
+
 use serde::{Deserialize, Serialize};
 
 use crate::acp::{AcpCommand, ImagePayload, TurnUsage};
@@ -101,19 +104,47 @@ pub(crate) fn is_compact_prompt(text: &str) -> bool {
         .is_some_and(|cmd| cmd.eq_ignore_ascii_case("compact"))
 }
 
+/// `/compact` 结束后异步补读本地 `CHECKPOINT` 日志的轮询间隔与最大等待时长。
+pub(crate) const COMPACT_SUMMARY_POLL_INTERVAL: Duration = Duration::from_millis(100);
+pub(crate) const COMPACT_SUMMARY_POLL_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// 记录发送 `/compact` 前 `transcript_full.jsonl` 与 `transcript.jsonl` 各自的字节偏移，
+/// 避免把全量日志的大偏移错用到精简日志上导致回退归零读出历史旧摘要。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct CompactLogOffsets {
+    pub full_offset: u64,
+    pub compact_offset: u64,
+}
+
+/// 跟踪一次 `/compact` 回合结束时尚未落盘的 `CHECKPOINT` 摘要，在短窗口内异步补齐正文。
+#[derive(Debug, Clone)]
+pub(crate) struct PendingCompactSummary {
+    pub session_id: String,
+    pub entry_id: u64,
+    pub header: String,
+    pub offsets: CompactLogOffsets,
+    pub started_at: Instant,
+    pub next_poll_at: Instant,
+}
+
 /// 查询本地 `agy` 会话日志当前字节偏移（仅在发送 `/compact` 前只读 `stat` 打点）。
-pub(crate) fn compact_log_offset_for_session(
-    brain_root: Option<&std::path::Path>,
+pub(crate) fn compact_log_offsets_for_session(
+    brain_root: Option<&Path>,
     session_id: &str,
-) -> u64 {
+) -> CompactLogOffsets {
     let Some(root) = brain_root else {
-        return 0;
+        return CompactLogOffsets::default();
     };
-    let path = crate::paths::agy_transcript_full_path(root, session_id)
-        .filter(|p| p.exists())
-        .or_else(|| crate::paths::agy_transcript_path(root, session_id));
-    path.and_then(|p| std::fs::metadata(p).ok())
-        .map_or(0, |m| m.len())
+    let full_offset = crate::paths::agy_transcript_full_path(root, session_id)
+        .and_then(|p| std::fs::metadata(p).ok())
+        .map_or(0, |m| m.len());
+    let compact_offset = crate::paths::agy_transcript_path(root, session_id)
+        .and_then(|p| std::fs::metadata(p).ok())
+        .map_or(0, |m| m.len());
+    CompactLogOffsets {
+        full_offset,
+        compact_offset,
+    }
 }
 
 /// 从 `agy` `CHECKPOINT` 原始正文提取结构化压缩摘要 Markdown（优先截取 `<summary>...</summary>` 正文）。
@@ -133,63 +164,226 @@ pub(crate) fn extract_compact_summary_markdown(raw: &str) -> String {
     trimmed.to_string()
 }
 
-/// 从本地 `agy` 只读会话日志中读取 `/compact` 本轮新追加的 `CHECKPOINT` 压缩摘要。
-pub(crate) fn read_compact_summary_after(
-    brain_root: Option<&std::path::Path>,
-    session_id: &str,
-    pre_offset: u64,
-) -> Option<String> {
+/// 从 `USER_INPUT` 记录的 `content` 字段提取 `<USER_REQUEST>...</USER_REQUEST>` 用户原话。
+fn extract_user_request_text(raw: &str) -> &str {
+    let trimmed = raw.trim();
+    if let Some(start) = trimmed.find("<USER_REQUEST>") {
+        let after_open = &trimmed[start + "<USER_REQUEST>".len()..];
+        if let Some(end) = after_open.find("</USER_REQUEST>") {
+            return after_open[..end].trim();
+        }
+        return after_open.trim();
+    }
+    trimmed
+}
+
+/// 判断一条 `CHECKPOINT` 记录是否已进入终态（过滤尚未写完的 `RUNNING` / `PENDING` 记录）。
+fn is_checkpoint_final(val: &serde_json::Value) -> bool {
+    val.get("status")
+        .and_then(serde_json::Value::as_str)
+        .is_none_or(|st| {
+            !st.eq_ignore_ascii_case("RUNNING") && !st.eq_ignore_ascii_case("PENDING")
+        })
+}
+
+/// 从单个 JSONL 日志文件的指定字节偏移之后提取最新一条已完成的 `CHECKPOINT` 摘要。
+fn read_compact_summary_from_file(path: &Path, pre_offset: u64) -> Option<String> {
     use std::io::{BufRead, BufReader, Seek, SeekFrom};
 
+    let mut file = std::fs::File::open(path).ok()?;
+    let len = file.metadata().map_or(0, |m| m.len());
+    let start = if pre_offset <= len { pre_offset } else { 0 };
+    file.seek(SeekFrom::Start(start)).ok()?;
+    let mut reader = BufReader::new(file);
+    let mut line = String::new();
+    let mut latest: Option<String> = None;
+    while let Ok(n) = reader.read_line(&mut line) {
+        if n == 0 {
+            break;
+        }
+        if line.contains("\"CHECKPOINT\"")
+            && let Ok(val) = serde_json::from_str::<serde_json::Value>(&line)
+            && val.get("type").and_then(serde_json::Value::as_str) == Some("CHECKPOINT")
+            && is_checkpoint_final(&val)
+            && let Some(content) = val.get("content").and_then(serde_json::Value::as_str)
+        {
+            let extracted = extract_compact_summary_markdown(content);
+            if !extracted.is_empty() {
+                latest = Some(extracted);
+            }
+        }
+        line.clear();
+    }
+    latest
+}
+
+/// 从本地 `agy` 只读会话日志中读取 `/compact` 本轮新追加的 `CHECKPOINT` 压缩摘要。
+///
+/// 优先使用 `transcript_full.jsonl`（未截断正文）；仅当 `allow_compact_fallback` 为 `true`
+/// 或全量日志文件本身不存在时，才使用 `transcript.jsonl` 及其独立偏移回退。
+pub(crate) fn read_compact_summary_after(
+    brain_root: Option<&Path>,
+    session_id: &str,
+    offsets: CompactLogOffsets,
+    allow_compact_fallback: bool,
+) -> Option<String> {
     let root = brain_root?;
-    let candidates = [
-        crate::paths::agy_transcript_full_path(root, session_id),
-        crate::paths::agy_transcript_path(root, session_id),
-    ];
-    for path in candidates.into_iter().flatten() {
-        let Ok(mut file) = std::fs::File::open(&path) else {
-            continue;
-        };
-        let len = file.metadata().map_or(0, |m| m.len());
-        let start = if pre_offset <= len { pre_offset } else { 0 };
-        if file.seek(SeekFrom::Start(start)).is_err() {
-            continue;
-        }
-        let mut reader = BufReader::new(file);
-        let mut line = String::new();
-        let mut latest: Option<String> = None;
-        while let Ok(n) = reader.read_line(&mut line) {
-            if n == 0 {
-                break;
-            }
-            if line.contains("\"CHECKPOINT\"")
-                && let Ok(val) = serde_json::from_str::<serde_json::Value>(&line)
-                && val.get("type").and_then(serde_json::Value::as_str) == Some("CHECKPOINT")
-                && let Some(content) = val.get("content").and_then(serde_json::Value::as_str)
-            {
-                let extracted = extract_compact_summary_markdown(content);
-                if !extracted.is_empty() {
-                    latest = Some(extracted);
-                }
-            }
-            line.clear();
-        }
-        if latest.is_some() {
-            return latest;
-        }
+    let full_path = crate::paths::agy_transcript_full_path(root, session_id);
+    let full_exists = full_path.as_ref().is_some_and(|p| p.exists());
+    if let Some(path) = full_path
+        && full_exists
+        && let Some(summary) = read_compact_summary_from_file(&path, offsets.full_offset)
+    {
+        return Some(summary);
+    }
+    if (allow_compact_fallback || !full_exists)
+        && let Some(path) = crate::paths::agy_transcript_path(root, session_id)
+        && let Some(summary) = read_compact_summary_from_file(&path, offsets.compact_offset)
+    {
+        return Some(summary);
     }
     None
 }
 
-/// 当 `/compact` 结束且后端未流式返回文本时，将压缩结果与 `CHECKPOINT` 摘要渲染到对话时间线。
+/// 按时间顺序从本地会话日志提取每一次 `/compact` 用户指令对应的 `CHECKPOINT` 摘要（中断未产出时记为 `None`）。
+fn read_compact_turn_summaries(brain_root: Option<&Path>, session_id: &str) -> Vec<Option<String>> {
+    use std::io::{BufRead, BufReader};
+
+    let Some(root) = brain_root else {
+        return Vec::new();
+    };
+    let path = crate::paths::agy_transcript_full_path(root, session_id)
+        .filter(|p| p.exists())
+        .or_else(|| crate::paths::agy_transcript_path(root, session_id));
+    let Some(path) = path else {
+        return Vec::new();
+    };
+    let Ok(file) = std::fs::File::open(path) else {
+        return Vec::new();
+    };
+    let mut reader = BufReader::new(file);
+    let mut line = String::new();
+    let mut pending_compact = false;
+    let mut results: Vec<Option<String>> = Vec::new();
+    while let Ok(n) = reader.read_line(&mut line) {
+        if n == 0 {
+            break;
+        }
+        if (line.contains("\"USER_INPUT\"") || line.contains("\"CHECKPOINT\""))
+            && let Ok(val) = serde_json::from_str::<serde_json::Value>(&line)
+        {
+            match val.get("type").and_then(serde_json::Value::as_str) {
+                Some("USER_INPUT") => {
+                    if pending_compact {
+                        results.push(None);
+                    }
+                    let req = val
+                        .get("content")
+                        .and_then(serde_json::Value::as_str)
+                        .map(extract_user_request_text)
+                        .unwrap_or("");
+                    pending_compact = is_compact_prompt(req);
+                }
+                Some("CHECKPOINT") if pending_compact && is_checkpoint_final(&val) => {
+                    let extracted = val
+                        .get("content")
+                        .and_then(serde_json::Value::as_str)
+                        .map(extract_compact_summary_markdown)
+                        .filter(|s| !s.is_empty());
+                    results.push(extracted);
+                    pending_compact = false;
+                }
+                _ => {}
+            }
+        }
+        line.clear();
+    }
+    if pending_compact {
+        results.push(None);
+    }
+    results
+}
+
+/// 恢复历史会话（`session/load`）后，为未携带助手回复的 `/compact` 回合回填本地 `CHECKPOINT` 压缩摘要。
+pub(crate) fn backfill_compact_summaries_on_load(
+    transcript: &mut crate::transcript::Transcript,
+    brain_root: Option<&Path>,
+    session_id: &str,
+    lang: crate::ui::rows::ToolLabelStyle,
+) -> bool {
+    let compact_user_indices: Vec<usize> = transcript
+        .entries
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, e)| {
+            (matches!(e.kind, crate::transcript::EntryKind::User { .. })
+                && is_compact_prompt(&e.text))
+            .then_some(idx)
+        })
+        .collect();
+    if compact_user_indices.is_empty() {
+        return false;
+    }
+
+    let log_results = read_compact_turn_summaries(brain_root, session_id);
+    if log_results.is_empty() {
+        return false;
+    }
+
+    // 后端历史回放若截断早期回合，则按尾部对齐最近几次 `/compact`
+    let aligned: Vec<(usize, Option<&String>)> = if log_results.len() >= compact_user_indices.len()
+    {
+        let start = log_results.len() - compact_user_indices.len();
+        compact_user_indices
+            .iter()
+            .copied()
+            .zip(log_results[start..].iter().map(Option::as_ref))
+            .collect()
+    } else {
+        compact_user_indices
+            .iter()
+            .copied()
+            .zip(log_results.iter().map(Option::as_ref))
+            .collect()
+    };
+
+    let header = if lang.is_en() {
+        "**Context compacted**"
+    } else {
+        "**上下文已压缩**"
+    };
+    let mut inserted = false;
+    for (user_idx, summary) in aligned.into_iter().rev() {
+        let Some(body) = summary else {
+            continue;
+        };
+        let turn_end = transcript.entries[user_idx + 1..]
+            .iter()
+            .position(|e| matches!(e.kind, crate::transcript::EntryKind::User { .. }))
+            .map_or(transcript.entries.len(), |rel| user_idx + 1 + rel);
+        let has_reply = transcript.entries[user_idx + 1..turn_end].iter().any(|e| {
+            matches!(e.kind, crate::transcript::EntryKind::Assistant { .. })
+                && !e.text.trim().is_empty()
+        });
+        if has_reply {
+            continue;
+        }
+        transcript.insert_assistant_at(turn_end, format!("{header}\n\n{body}"));
+        inserted = true;
+    }
+    inserted
+}
+
+/// 当 `/compact` 结束且后端未流式返回文本时，将压缩结果与 `CHECKPOINT` 摘要渲染到对话时间线；
+/// 若 `agy` 尚未将 `CHECKPOINT` 刷盘，则返回短窗口异步补读任务供定时器继续拉取。
 pub(crate) fn attach_compact_result_to_transcript(
     transcript: &mut crate::transcript::Transcript,
-    brain_root: Option<&std::path::Path>,
+    brain_root: Option<&Path>,
     session_id: Option<&str>,
-    pre_log_offset: u64,
+    offsets: CompactLogOffsets,
     range: Option<(u64, u64)>,
     lang: crate::ui::rows::ToolLabelStyle,
-) {
+) -> Option<PendingCompactSummary> {
     let has_reply = transcript
         .entries
         .iter()
@@ -200,11 +394,11 @@ pub(crate) fn attach_compact_result_to_transcript(
                 && !e.text.trim().is_empty()
         });
     if has_reply {
-        return;
+        return None;
     }
 
-    let summary = session_id
-        .and_then(|sid| read_compact_summary_after(brain_root, sid, pre_log_offset));
+    let summary =
+        session_id.and_then(|sid| read_compact_summary_after(brain_root, sid, offsets, false));
     let prefix = if transcript.context_estimated { "~" } else { "" };
     let header = match range {
         Some((before, after)) if before > 0 => {
@@ -232,11 +426,69 @@ pub(crate) fn attach_compact_result_to_transcript(
             }
         }
     };
-    let reply = match summary {
+    // 若末尾残留仅空白的未封口助手条目，先清空白再写入，避免头部多出空行
+    if let Some(last) = transcript.entries.last_mut()
+        && matches!(last.kind, crate::transcript::EntryKind::Assistant { done_line: None })
+        && last.text.trim().is_empty()
+    {
+        last.text.clear();
+    }
+    let reply = match &summary {
         Some(body) => format!("{header}\n\n{body}"),
-        None => header,
+        None => header.clone(),
     };
     transcript.append_assistant(&reply);
+
+    if summary.is_none()
+        && brain_root.is_some()
+        && let Some(sid) = session_id
+        && let Some(entry_id) = transcript.entries.last().map(|e| e.id)
+    {
+        let now = Instant::now();
+        return Some(PendingCompactSummary {
+            session_id: sid.to_string(),
+            entry_id,
+            header,
+            offsets,
+            started_at: now,
+            next_poll_at: now + COMPACT_SUMMARY_POLL_INTERVAL,
+        });
+    }
+    None
+}
+
+/// 推进一次 `/compact` 压缩摘要的延迟补读，命中后原地回填正文并自动清除等待状态。
+pub(crate) fn poll_pending_compact_summary(
+    pending: &mut Option<PendingCompactSummary>,
+    transcript: &mut crate::transcript::Transcript,
+    brain_root: Option<&Path>,
+    now: Instant,
+) -> bool {
+    let Some(task) = pending.as_mut() else {
+        return false;
+    };
+    if now < task.next_poll_at {
+        return false;
+    }
+    let timed_out = now.saturating_duration_since(task.started_at) >= COMPACT_SUMMARY_POLL_TIMEOUT;
+    if let Some(body) =
+        read_compact_summary_after(brain_root, &task.session_id, task.offsets, timed_out)
+    {
+        let entry_id = task.entry_id;
+        let updated_text = format!("{}\n\n{body}", task.header);
+        *pending = None;
+        if let Some(entry) = transcript.entries.iter_mut().rev().find(|e| e.id == entry_id) {
+            entry.text = updated_text;
+            return true;
+        }
+        return false;
+    }
+    if timed_out {
+        *pending = None;
+        return false;
+    }
+    task.next_poll_at = now + COMPACT_SUMMARY_POLL_INTERVAL;
+    false
 }
 
 /// 跟踪单个已发往 ACP 后端但尚未返回响应的 Prompt 请求。
@@ -248,7 +500,7 @@ pub struct InFlightPrompt {
     pub was_concurrent: bool,
     pub is_compact: bool,
     pub pre_compact_context: u64,
-    pub pre_compact_log_offset: u64,
+    pub(crate) pre_compact_log_offsets: CompactLogOffsets,
 }
 
 impl App {
@@ -344,10 +596,10 @@ impl App {
             self.next_prompt_id = self.next_prompt_id.wrapping_add(1).max(1);
             let is_compact = is_compact_prompt(&prompt_text);
             let pre_compact_context = self.transcript.context_used;
-            let pre_compact_log_offset = if is_compact {
-                compact_log_offset_for_session(self.subagents.local_root(), &sid)
+            let pre_compact_log_offsets = if is_compact {
+                compact_log_offsets_for_session(self.subagents.local_root(), &sid)
             } else {
-                0
+                CompactLogOffsets::default()
             };
             self.in_flight_prompts.push(InFlightPrompt {
                 id: prompt_id,
@@ -356,7 +608,7 @@ impl App {
                 was_concurrent,
                 is_compact,
                 pre_compact_context,
-                pre_compact_log_offset,
+                pre_compact_log_offsets,
             });
             self.busy = true;
             self.sync_wechat_state();
@@ -504,11 +756,11 @@ impl App {
                     .transcript
                     .apply_post_compact_context(prompt.pre_compact_context, usage.as_ref());
                 let sid = self.transcript.session_id.clone();
-                attach_compact_result_to_transcript(
+                self.pending_compact_summary = attach_compact_result_to_transcript(
                     &mut self.transcript,
                     self.subagents.local_root(),
                     sid.as_deref(),
-                    prompt.pre_compact_log_offset,
+                    prompt.pre_compact_log_offsets,
                     range,
                     self.tool_labels,
                 );
@@ -1123,6 +1375,215 @@ mod tests {
         });
         let last2 = app.transcript.entries.last().expect("native reply");
         assert_eq!(last2.text, "Backend native compact summary");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn compact_retries_delayed_checkpoint_without_falling_back_to_stale_compact_log() {
+        use std::io::Write;
+
+        let dir = std::env::temp_dir().join(format!(
+            "agy-tui-compact-retry-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let sid = "sess-compact-retry";
+        let logs_dir = dir.join(sid).join(".system_generated").join("logs");
+        std::fs::create_dir_all(&logs_dir).unwrap();
+        let full_log = logs_dir.join("transcript_full.jsonl");
+        let compact_log = logs_dir.join("transcript.jsonl");
+
+        // 1. 全量日志体积显著大于精简日志，且精简日志中含一条历史旧 CHECKPOINT，复现跨文件偏移归零串读 Bug
+        let filler = "x".repeat(4096);
+        std::fs::write(
+            &full_log,
+            format!(
+                "{{\"step_index\":1,\"type\":\"CHECKPOINT\",\"status\":\"DONE\",\"content\":\"<summary>OLD FULL</summary>\"}}\n\
+                 {{\"step_index\":2,\"type\":\"GENERIC\",\"status\":\"DONE\",\"content\":\"{filler}\"}}\n"
+            ),
+        )
+        .unwrap();
+        std::fs::write(
+            &compact_log,
+            "{\"step_index\":1,\"type\":\"CHECKPOINT\",\"status\":\"DONE\",\"content\":\"<summary>OLD STALE</summary>\"}\n",
+        )
+        .unwrap();
+
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut app = App::new(Some(AcpClient::dummy_for_test(tx)), "/tmp".into(), None, false, false);
+        app.subagents.enable_local(dir.clone());
+        app.connecting = false;
+        app.transcript.session_id = Some(sid.into());
+        app.transcript.record_usage_update(300_000, 1_048_576);
+
+        // 2. 提交 `/compact`，且在 `PromptFinished` 到达时 `agy` 尚未将新 CHECKPOINT 刷入磁盘
+        app.submit_text("/compact".into());
+        let p1 = match rx.try_recv().unwrap() {
+            AcpCommand::Prompt { prompt_id, .. } => prompt_id,
+            _ => panic!("expected /compact"),
+        };
+        app.handle_acp_event(AcpEvent::PromptFinished {
+            prompt_id: p1,
+            stop_reason: "end_turn".into(),
+            usage: Some(TurnUsage {
+                input_tokens: 2_000,
+                output_tokens: 3_000,
+                cached_read_tokens: 298_000,
+                thought_tokens: 0,
+                total_tokens: 303_000,
+            }),
+        });
+
+        // 未落盘前只展示压缩头并挂起异步补读，绝不能误拉出 `OLD STALE`
+        let entry_id = app.transcript.entries.last().expect("compact entry").id;
+        let initial_text = app.transcript.entries.last().unwrap().text.clone();
+        assert!(initial_text.contains("Context compacted"), "got: {initial_text}");
+        assert!(!initial_text.contains("OLD STALE"), "must not read stale checkpoint: {initial_text}");
+        assert!(app.pending_compact_summary.is_some());
+        assert!(app.next_timer_delay().is_some());
+
+        // 3. 模拟 agy 先写入 RUNNING 状态或半行，随后数毫秒后刷出完整的 DONE CHECKPOINT
+        {
+            let mut f = std::fs::OpenOptions::new().append(true).open(&full_log).unwrap();
+            writeln!(
+                f,
+                "{{\"step_index\":10,\"type\":\"CHECKPOINT\",\"status\":\"RUNNING\",\"content\":\"partial\"}}"
+            )
+            .unwrap();
+        }
+        let t1 = Instant::now() + COMPACT_SUMMARY_POLL_INTERVAL + Duration::from_millis(10);
+        assert!(!poll_pending_compact_summary(
+            &mut app.pending_compact_summary,
+            &mut app.transcript,
+            app.subagents.local_root(),
+            t1,
+        ));
+        assert!(app.pending_compact_summary.is_some());
+
+        {
+            let mut f = std::fs::OpenOptions::new().append(true).open(&full_log).unwrap();
+            writeln!(
+                f,
+                "{{\"step_index\":11,\"type\":\"CHECKPOINT\",\"status\":\"DONE\",\"content\":\"<summary>FRESH DELAYED SUMMARY</summary>\"}}"
+            )
+            .unwrap();
+        }
+        let t2 = t1 + COMPACT_SUMMARY_POLL_INTERVAL + Duration::from_millis(10);
+        assert!(poll_pending_compact_summary(
+            &mut app.pending_compact_summary,
+            &mut app.transcript,
+            app.subagents.local_root(),
+            t2,
+        ));
+        assert!(app.pending_compact_summary.is_none());
+
+        let updated = app
+            .transcript
+            .entries
+            .iter()
+            .find(|e| e.id == entry_id)
+            .expect("compact entry preserved");
+        assert!(
+            updated.text.contains("Context compacted")
+                && updated.text.contains("FRESH DELAYED SUMMARY"),
+            "expected delayed summary backfilled in-place:\n{}",
+            updated.text
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn session_load_backfills_compact_checkpoint_summaries_without_duplicating() {
+        use crate::acp::SessionUpdate;
+
+        let dir = std::env::temp_dir().join(format!(
+            "agy-tui-compact-reload-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let sid = "sess-compact-reload";
+        let logs_dir = dir.join(sid).join(".system_generated").join("logs");
+        std::fs::create_dir_all(&logs_dir).unwrap();
+        let full_log = logs_dir.join("transcript_full.jsonl");
+
+        // 包含：普通对话 + 自动压缩 CHECKPOINT（非 /compact 触发） + /compact + 后续对话
+        let log_lines = [
+            serde_json::json!({"type": "USER_INPUT", "content": "<USER_REQUEST>\nhi\n</USER_REQUEST>"}),
+            serde_json::json!({"type": "CHECKPOINT", "status": "DONE", "content": "<summary>AUTO COMPACT</summary>"}),
+            serde_json::json!({"type": "USER_INPUT", "content": "<USER_REQUEST>\n/compact\n</USER_REQUEST>"}),
+            serde_json::json!({"type": "SYSTEM_MESSAGE", "content": "notice"}),
+            serde_json::json!({"type": "CHECKPOINT", "status": "DONE", "content": "# Resuming\n<summary>\n## Restored Summary\n- Ready\n</summary>"}),
+            serde_json::json!({"type": "USER_INPUT", "content": "<USER_REQUEST>\nnext\n</USER_REQUEST>"}),
+        ];
+        let body = log_lines
+            .iter()
+            .map(serde_json::Value::to_string)
+            .collect::<Vec<_>>()
+            .join("\n")
+            + "\n";
+        std::fs::write(&full_log, body).unwrap();
+
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut app = App::new(Some(AcpClient::dummy_for_test(tx)), "/tmp".into(), Some(sid.into()), false, false);
+        app.subagents.enable_local(dir.clone());
+
+        // 模拟 session/load 回放（agy 不会回放 CHECKPOINT，仅回放用户与助手消息）
+        app.handle_acp_event(AcpEvent::Update {
+            session_id: sid.into(),
+            update: SessionUpdate::UserMessageChunk {
+                text: "hi".into(),
+                images: Vec::new(),
+            },
+        });
+        app.handle_acp_event(AcpEvent::Update {
+            session_id: sid.into(),
+            update: SessionUpdate::AgentMessageChunk("hello".into()),
+        });
+        app.handle_acp_event(AcpEvent::Update {
+            session_id: sid.into(),
+            update: SessionUpdate::UserMessageChunk {
+                text: "/compact".into(),
+                images: Vec::new(),
+            },
+        });
+        app.handle_acp_event(AcpEvent::Update {
+            session_id: sid.into(),
+            update: SessionUpdate::UserMessageChunk {
+                text: "next".into(),
+                images: Vec::new(),
+            },
+        });
+        app.handle_acp_event(AcpEvent::Update {
+            session_id: sid.into(),
+            update: SessionUpdate::AgentMessageChunk("done".into()),
+        });
+        app.handle_acp_event(AcpEvent::SessionReady {
+            session_id: sid.into(),
+            config_options: Vec::new(),
+            modes: Vec::new(),
+            current_mode: None,
+            current_model_name: None,
+            tier: None,
+            is_load: true,
+        });
+
+        let texts: Vec<&str> = app.transcript.entries.iter().map(|e| e.text.as_str()).collect();
+        assert_eq!(texts.len(), 6, "expected backfilled compact entry: {texts:?}");
+        assert_eq!(texts[2], "/compact");
+        assert!(
+            texts[3].contains("Context compacted") && texts[3].contains("## Restored Summary"),
+            "expected compact summary inserted right after /compact, got: {:?}",
+            texts[3]
+        );
+        assert!(!texts[3].contains("AUTO COMPACT"));
+        assert_eq!(texts[4], "next");
+        assert_eq!(texts[5], "done");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -50,6 +50,8 @@ pub struct CompletionItem {
     pub accent_primary: bool,
     /// 原始命令名（仅 `Command` 模式用于 Enter 直达执行）
     pub command_name: Option<String>,
+    /// 是否仅通过描述文案命中（命令名本身不含检索词），用于防止 Enter 误劫持用户输入的精确斜杠命令
+    pub description_only_match: bool,
 }
 
 /// 供 UI 渲染与按键交互使用的完整补全菜单快照。
@@ -357,6 +359,7 @@ fn build_command_items(
                     description: desc.to_string(),
                     accent_primary: true,
                     command_name: Some(name.to_string()),
+                    description_only_match: rank == 3,
                 },
             ));
             order += 1;
@@ -379,6 +382,7 @@ fn build_command_items(
                     description: cmd.description.clone(),
                     accent_primary: false,
                     command_name: Some(cmd.name.clone()),
+                    description_only_match: rank == 3,
                 },
             ));
             order += 1;
@@ -423,6 +427,7 @@ fn build_skill_items(
                     description: desc,
                     accent_primary: in_remote,
                     command_name: None,
+                    description_only_match: false,
                 },
             ));
         }
@@ -462,6 +467,7 @@ fn build_file_items(query: &str, files: &[String]) -> Vec<CompletionItem> {
                 description: parent_dir,
                 accent_primary: true,
                 command_name: None,
+                description_only_match: false,
             }
         })
         .collect()

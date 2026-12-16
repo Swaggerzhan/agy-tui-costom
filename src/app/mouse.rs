@@ -214,6 +214,15 @@ impl App {
             if rect_contains(side.quota_area, col, row) {
                 return HoverTarget::SidebarQuota;
             }
+            if rect_contains(side.mcp_header_area, col, row) {
+                return HoverTarget::SidebarMcpHeader;
+            }
+            if rect_contains(side.skills_header_area, col, row) {
+                return HoverTarget::SidebarSkillsHeader;
+            }
+            if let Some((_, skill)) = side.skill_rows.iter().find(|(y, _)| *y == row) {
+                return HoverTarget::SidebarSkill(skill.clone());
+            }
             if rect_contains(side.todo_area, col, row) {
                 return HoverTarget::SidebarTodo;
             }
@@ -437,6 +446,18 @@ impl App {
         }
         if let HoverTarget::SidebarQuota = self.resolve_hover_target(col, row) {
             self.refresh_quota_manual();
+            return;
+        }
+        if let HoverTarget::SidebarMcpHeader = self.resolve_hover_target(col, row) {
+            self.toggle_sidebar_mcp();
+            return;
+        }
+        if let HoverTarget::SidebarSkillsHeader = self.resolve_hover_target(col, row) {
+            self.toggle_sidebar_skills();
+            return;
+        }
+        if let HoverTarget::SidebarSkill(skill) = self.resolve_hover_target(col, row) {
+            self.insert_sidebar_skill(&skill);
             return;
         }
         if let HoverTarget::SidebarTodo = self.resolve_hover_target(col, row) {

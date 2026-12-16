@@ -229,13 +229,14 @@ fn build_left_spans(
 }
 
 /// 分层组装右侧紧凑上下文进度条与缓存命中率片段：
-/// 统一格式 `▰▰▰▱▱▱ 414k/1M(41.4%,Σ95%)`，窄屏逐级降级保进度条与上下文占比。
+/// 默认 12 格进度条 `▰▰▰▰▰▱▱▱▱▱▱▱ 414k/1M(41.4%,Σ95%)`，窄屏先缩回 6 格再逐级降级保核心占比。
 fn build_usage_spans(
     view: &ViewState<'_>,
     hovered: bool,
     avail: usize,
 ) -> (Vec<Span<'static>>, usize) {
-    const CTX_BAR_W: usize = 6;
+    const CTX_BAR_W_WIDE: usize = 12;
+    const CTX_BAR_W_COMPACT: usize = 6;
     let p = theme::palette();
     let style_with_hover = |base: Style| {
         if hovered {
@@ -267,11 +268,6 @@ fn build_usage_spans(
         } else {
             base_ctx_style
         };
-        let filled = ((pct / 100.0) * CTX_BAR_W as f64)
-            .round()
-            .max(1.0) as usize;
-        let filled = filled.min(CTX_BAR_W);
-        let empty = CTX_BAR_W.saturating_sub(filled);
         let prefix = if view.transcript.context_estimated {
             "~"
         } else {
@@ -284,8 +280,7 @@ fn build_usage_spans(
         );
         let pct_text = format!("{pct:.1}%");
         Some((
-            "▰".repeat(filled),
-            "▱".repeat(empty),
+            pct,
             bar_fill_style,
             ratio,
             pct_text,
@@ -309,8 +304,8 @@ fn build_usage_spans(
         None
     };
 
-    // 5 级紧凑退化：`▰▰▰▱▱▱ 414k/1M(41.4%,Σ95%)` -> `▰▰▰▱▱▱ 414k/1M(41.4%)` -> `▰▰▰▱▱▱ 41.4%,Σ95%` -> `▰▰▰▱▱▱ 41.4%` -> `41.4%`
-    let build = |include_bar: bool, include_ratio: bool, include_cache: bool| {
+    // 6 级紧凑退化：12 格满显 -> 6 格满显 -> 6 格去缓存 -> 6 格去比率 -> 6 格仅百分比 -> 纯百分比
+    let build = |bar_w: usize, include_ratio: bool, include_cache: bool| {
         let mut spans: Vec<Span<'static>> = Vec::new();
         let mut width = 0usize;
         let push = |spans: &mut Vec<Span<'static>>, width: &mut usize, text: String, style: Style| {
@@ -318,15 +313,18 @@ fn build_usage_spans(
             spans.push(Span::styled(text, style_with_hover(style)));
         };
 
-        if let Some((bar_filled, bar_empty, bar_style, ratio, pct_text, ratio_style, pct_style)) =
-            &ctx_part
-        {
-            if include_bar {
-                if !bar_filled.is_empty() {
-                    push(&mut spans, &mut width, bar_filled.clone(), *bar_style);
+        if let Some((pct, bar_style, ratio, pct_text, ratio_style, pct_style)) = &ctx_part {
+            if bar_w > 0 {
+                let filled = ((*pct / 100.0) * bar_w as f64)
+                    .round()
+                    .max(1.0) as usize;
+                let filled = filled.min(bar_w);
+                let empty = bar_w.saturating_sub(filled);
+                if filled > 0 {
+                    push(&mut spans, &mut width, "▰".repeat(filled), *bar_style);
                 }
-                if !bar_empty.is_empty() {
-                    push(&mut spans, &mut width, bar_empty.clone(), theme::faint());
+                if empty > 0 {
+                    push(&mut spans, &mut width, "▱".repeat(empty), theme::faint());
                 }
                 push(&mut spans, &mut width, " ".to_string(), theme::faint());
             }
@@ -358,14 +356,15 @@ fn build_usage_spans(
         (spans, width)
     };
 
-    for (inc_bar, inc_ratio, inc_cache) in [
-        (true, true, true),
-        (true, true, false),
-        (true, false, true),
-        (true, false, false),
-        (false, false, false),
+    for (bar_w, inc_ratio, inc_cache) in [
+        (CTX_BAR_W_WIDE, true, true),
+        (CTX_BAR_W_COMPACT, true, true),
+        (CTX_BAR_W_COMPACT, true, false),
+        (CTX_BAR_W_COMPACT, false, true),
+        (CTX_BAR_W_COMPACT, false, false),
+        (0, false, false),
     ] {
-        let (spans, w) = build(inc_bar, inc_ratio, inc_cache);
+        let (spans, w) = build(bar_w, inc_ratio, inc_cache);
         if w > 0 && w <= avail {
             return (spans, w);
         }
@@ -413,10 +412,10 @@ mod tests {
             x += u16::try_from(sym.width()).unwrap_or(1).max(1);
         }
 
-        // 1. 验证右侧统一采用 `▰▰▱▱▱▱ 414k/1M(41.4%,Σ95%)` 格式，不展示累计缓存数量
+        // 1. 验证右侧统一采用 12 格 `▰▰▰▰▰▱▱▱▱▱▱▱ 414k/1M(41.4%,Σ95%)` 格式，不展示累计缓存数量
         assert!(
-            row_text.contains("▰▰▱▱▱▱ 414k/1M(41.4%,Σ95%)"),
-            "expected unified compact usage with context progress bar: {row_text:?}"
+            row_text.contains("▰▰▰▰▰▱▱▱▱▱▱▱ 414k/1M(41.4%,Σ95%)"),
+            "expected unified compact usage with 12-cell context progress bar: {row_text:?}"
         );
         assert!(row_text.contains("(main)"), "missing git branch: {row_text:?}");
 
@@ -425,7 +424,7 @@ mod tests {
             let byte_idx = row_text.find(needle).expect("needle in footer");
             row_text[..byte_idx].width() as u16
         };
-        let bar_col = find_col("▰▰▱▱▱▱");
+        let bar_col = find_col("▰▰▰▰▰▱▱▱▱▱▱▱");
         let ratio_col = find_col("414k/1M");
         let pct_col = find_col("41.4%");
         let cache_col = find_col("Σ95%");
@@ -444,7 +443,7 @@ mod tests {
         assert!(hit.right() <= find_col("(main)"));
         assert!(app.last_hits.footer.model.width > 0, "footer model chip should be clickable");
 
-        // 4. 英文语义风格下同样统一保持 `▰▰▱▱▱▱ 414k/1M(41.4%,Σ95%)`
+        // 4. 英文语义风格下同样统一保持 12 格 `▰▰▰▰▰▱▱▱▱▱▱▱ 414k/1M(41.4%,Σ95%)`
         app.tool_labels = ToolLabelStyle::Semantic;
         term.draw(|f| app.render(f)).unwrap();
         let en_buf = term.backend().buffer();
@@ -456,8 +455,8 @@ mod tests {
             ex += u16::try_from(sym.width()).unwrap_or(1).max(1);
         }
         assert!(
-            en_row.contains("▰▰▱▱▱▱ 414k/1M(41.4%,Σ95%)"),
-            "expected unified en compact usage with context bar: {en_row:?}"
+            en_row.contains("▰▰▰▰▰▱▱▱▱▱▱▱ 414k/1M(41.4%,Σ95%)"),
+            "expected unified en compact usage with 12-cell context bar: {en_row:?}"
         );
 
         // 5. `/compact` 估算态在底栏显示 `~` 前缀，便于区分估算值与服务端实测值
@@ -473,7 +472,7 @@ mod tests {
             sx += u16::try_from(sym.width()).unwrap_or(1).max(1);
         }
         assert!(
-            est_row.contains("▰▱▱▱▱▱ ~16k/1M(1.6%,Σ95%)"),
+            est_row.contains("▰▱▱▱▱▱▱▱▱▱▱▱ ~16k/1M(1.6%,Σ95%)"),
             "expected estimated post-compact context bar with ~ prefix: {est_row:?}"
         );
 

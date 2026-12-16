@@ -21,6 +21,7 @@ mod render_audit_tests;
 pub mod rows;
 pub mod selection;
 pub mod sidebar;
+mod sidebar_capabilities;
 mod sidebar_telemetry;
 mod sidebar_workers;
 mod sticky_prompt;
@@ -91,6 +92,9 @@ pub enum HoverTarget {
     SidebarBackground(u64),
     SidebarSubagent(u64),
     SidebarQuota,
+    SidebarMcpHeader,
+    SidebarSkillsHeader,
+    SidebarSkill(String),
     SidebarTodo,
     InlineButton {
         row: u16,
@@ -212,6 +216,9 @@ pub struct ViewState<'a> {
     pub background_tasks: &'a [BackgroundTask],
     pub subagents: &'a [crate::subagent::Agent],
     pub quota: &'a crate::quota::QuotaTracker,
+    pub capabilities: &'a crate::capabilities::CapabilitiesCache,
+    pub sidebar_mcp_collapsed: bool,
+    pub sidebar_skills_collapsed: bool,
     pub recent_sessions: &'a [SessionSummary],
     pub sidebar_workers: &'a [SidebarWorkerItem],
     pub sidebar_sessions: &'a [SidebarSessionItem],
@@ -621,6 +628,9 @@ pub fn draw(frame: &mut Frame, view: &ViewState<'_>, cache: &mut MdCache) -> Fra
                 background_tasks: view.background_tasks,
                 subagents: view.subagents,
                 quota: view.quota,
+                capabilities: view.capabilities,
+                sidebar_mcp_collapsed: view.sidebar_mcp_collapsed,
+                sidebar_skills_collapsed: view.sidebar_skills_collapsed,
                 started_at: view.started_at,
                 sidebar_workers: view.sidebar_workers,
                 sidebar_sessions: view.sidebar_sessions,

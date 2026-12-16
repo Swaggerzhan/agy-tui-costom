@@ -29,6 +29,9 @@ const MAX_DEFAULT_SESSIONS: usize = 6;
 pub struct SidebarHits {
     pub area: Rect,
     pub quota_area: Rect,
+    pub mcp_header_area: Rect,
+    pub skills_header_area: Rect,
+    pub skill_rows: Vec<(u16, String)>, // (screen_y, skill_name)
     pub context_area: Rect,
     pub todo_area: Rect,
     pub todo_entry_id: Option<u64>,
@@ -51,6 +54,9 @@ pub struct SidebarData<'a> {
     pub background_tasks: &'a [BackgroundTask],
     pub subagents: &'a [crate::subagent::Agent],
     pub quota: &'a crate::quota::QuotaTracker,
+    pub capabilities: &'a crate::capabilities::CapabilitiesCache,
+    pub sidebar_mcp_collapsed: bool,
+    pub sidebar_skills_collapsed: bool,
     pub started_at: Instant,
     pub sidebar_workers: &'a [SidebarWorkerItem],
     pub sidebar_sessions: &'a [SidebarSessionItem],
@@ -333,7 +339,7 @@ pub fn draw(frame: &mut Frame, area: Rect, data: &SidebarData<'_>) -> SidebarHit
         !data.sidebar_workers.is_empty() || !data.sidebar_sessions.is_empty();
     if has_switch_sections && lines.len() > 4 {
         lines.push(Line::default());
-        lines.push(divider_line);
+        lines.push(divider_line.clone());
     }
 
     super::sidebar_workers::append_workers_section(
@@ -550,6 +556,15 @@ pub fn draw(frame: &mut Frame, area: Rect, data: &SidebarData<'_>) -> SidebarHit
         }
     }
 
+    // 5. MCP 与模型可用 Skills 可折叠分区（紧邻 Sessions 下方）
+    let cap_marks = super::sidebar_capabilities::append_capabilities_sections(
+        &mut lines,
+        data,
+        w,
+        hover_bg,
+        &divider_line,
+    );
+
     let max_h = usize::from(inner.height);
     let total_lines = lines.len();
     let overflow = total_lines > max_h && max_h >= 2;
@@ -586,6 +601,34 @@ pub fn draw(frame: &mut Frame, area: Rect, data: &SidebarData<'_>) -> SidebarHit
         if row_idx >= scroll && row_idx < visible_end {
             hits.session_rows
                 .push((inner.y + (row_idx - scroll) as u16, sid));
+        }
+    }
+    if let Some(row_idx) = cap_marks.mcp_header_row
+        && row_idx >= scroll
+        && row_idx < visible_end
+    {
+        hits.mcp_header_area = Rect::new(
+            inner.x,
+            inner.y + (row_idx - scroll) as u16,
+            inner.width,
+            1,
+        );
+    }
+    if let Some(row_idx) = cap_marks.skills_header_row
+        && row_idx >= scroll
+        && row_idx < visible_end
+    {
+        hits.skills_header_area = Rect::new(
+            inner.x,
+            inner.y + (row_idx - scroll) as u16,
+            inner.width,
+            1,
+        );
+    }
+    for (row_idx, skill) in cap_marks.skill_rows {
+        if row_idx >= scroll && row_idx < visible_end {
+            hits.skill_rows
+                .push((inner.y + (row_idx - scroll) as u16, skill));
         }
     }
 

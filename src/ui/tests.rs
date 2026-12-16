@@ -716,7 +716,7 @@ fn esc_cancels_active_async_followup_and_emits_cancelled_line() {
     assert!(!app.is_generating());
     let last = app.transcript.entries.last().expect("has cancelled done line");
     assert!(
-        matches!(&last.kind, crate::transcript::EntryKind::Assistant { done_line: Some(m) } if m.contains("已中断")),
+        matches!(&last.kind, crate::transcript::EntryKind::Assistant { done_line: Some(m) } if m.contains("Cancelled")),
         "pressing Esc during async follow-up should finish turn as cancelled"
     );
 }
@@ -906,10 +906,10 @@ fn sidebar_renders_quota_5h_7d_used_bars_and_footer_renders_context_bar() {
     assert!(screen.contains("7d") && screen.contains("15%"), "expected 7d used% (1 - 0.85):\n{screen}");
     assert!(screen.contains("25%"), "expected Claude/GPT 7d used% (1 - 0.75):\n{screen}");
 
-    // 2. 聊天窗口底栏包含 Context 迷你进度条
+    // 2. 聊天窗口底栏包含 12 格 Context 进度条
     let footer_row = screen.lines().last().unwrap_or("");
     assert!(
-        footer_row.contains("▰▰▰▱▱▱ 450k/1M(45.0%,Σ90%)"),
+        footer_row.contains("▰▰▰▰▰▱▱▱▱▱▱▱ 450k/1M(45.0%,Σ90%)"),
         "expected context progress bar in chat footer: {footer_row:?}"
     );
 
@@ -966,4 +966,218 @@ fn ui_chrome_defaults_to_english_and_switches_live_via_tools_command() {
         back_en.contains("▸ Steer") && back_en.contains("Sessions"),
         "UI chrome should switch back to English after /tools en:\n{back_en}"
     );
+}
+
+#[test]
+fn turn_done_line_switches_first_token_and_cancelled_live_between_en_and_zh() {
+    use std::time::{Duration, Instant};
+
+    theme::init(ThemePreset::MiyuLavender, true);
+    let mut app = App::new(None, "/workspace/demo".into(), None, false, true);
+    app.connecting = false;
+    app.transcript.push_user("ping".into(), Vec::new());
+    let now = Instant::now();
+    app.transcript.turn_started = Some(now - Duration::from_secs(5));
+    app.transcript.turn_first_token = Some(now - Duration::from_secs(3));
+    app.transcript.append_assistant("pong");
+    app.transcript.finish_turn("Gemini 4 Neon", "cancelled", None);
+
+    let mut term = Terminal::new(TestBackend::new(140, 36)).unwrap();
+    term.draw(|f| app.render(f)).unwrap();
+    let en = buffer_to_text(term.backend().buffer(), 140, 36);
+    assert!(
+        en.contains("First Token 2.0s") && en.contains("Cancelled") && !en.contains("首字 "),
+        "done line should default to English:\n{en}"
+    );
+
+    app.submit_text("/tools zh".into());
+    term.draw(|f| app.render(f)).unwrap();
+    let zh = buffer_to_text(term.backend().buffer(), 140, 36);
+    assert!(
+        zh.contains("首字 2.0s") && zh.contains("已中断") && !zh.contains("First Token"),
+        "done line should switch live to Chinese after /tools zh:\n{zh}"
+    );
+
+    app.submit_text("/tools en".into());
+    term.draw(|f| app.render(f)).unwrap();
+    let back_en = buffer_to_text(term.backend().buffer(), 140, 36);
+    assert!(
+        back_en.contains("First Token 2.0s") && back_en.contains("Cancelled"),
+        "done line should switch back to English after /tools en:\n{back_en}"
+    );
+}
+
+#[test]
+fn sidebar_renders_collapsible_mcp_and_skills_below_sessions_with_hover_and_click() {
+    use crossterm::event::{KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+
+    fn click(app: &mut App, col: u16, row: u16) {
+        app.handle_mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: col,
+            row,
+            modifiers: KeyModifiers::NONE,
+        });
+        app.handle_mouse(MouseEvent {
+            kind: MouseEventKind::Up(MouseButton::Left),
+            column: col,
+            row,
+            modifiers: KeyModifiers::NONE,
+        });
+    }
+
+    theme::init(ThemePreset::MiyuLavender, true);
+    let mut app = App::new(None, "/workspace/demo".into(), None, true, true);
+    let mut term = Terminal::new(TestBackend::new(140, 42)).unwrap();
+    term.draw(|f| app.render(f)).unwrap();
+    let screen = buffer_to_text(term.backend().buffer(), 140, 42);
+
+    // 1. 默认展开：位于 Sessions 下方，分别渲染 MCP 服务器名与模型可用 Skills 名
+    let last_session_y = app
+        .last_hits
+        .sidebar
+        .session_rows
+        .iter()
+        .map(|(y, _)| *y)
+        .max()
+        .expect("demo sessions visible");
+    let mcp_hdr = app.last_hits.sidebar.mcp_header_area;
+    let skills_hdr = app.last_hits.sidebar.skills_header_area;
+    assert_eq!(mcp_hdr.height, 1, "MCP header area missing: {mcp_hdr:?}");
+    assert_eq!(skills_hdr.height, 1, "Skills header area missing: {skills_hdr:?}");
+    assert!(
+        mcp_hdr.y > last_session_y && skills_hdr.y > mcp_hdr.y,
+        "expected Sessions ({last_session_y}) < MCP ({}) < Skills ({})",
+        mcp_hdr.y,
+        skills_hdr.y
+    );
+    assert!(
+        screen.contains("▾ MCP") && screen.contains("● tavily"),
+        "expected expanded MCP section with server name only:\n{screen}"
+    );
+    assert!(
+        screen.contains("▾ Skills")
+            && screen.contains("commit")
+            && screen.contains("design-doc")
+            && screen.contains("system-views"),
+        "expected expanded Skills section:\n{screen}"
+    );
+
+    // 2. 悬停 MCP 标题显示折叠提示（英/中双语）
+    app.handle_mouse(MouseEvent {
+        kind: MouseEventKind::Moved,
+        column: mcp_hdr.x + 1,
+        row: mcp_hdr.y,
+        modifiers: KeyModifiers::NONE,
+    });
+    assert_eq!(app.hover, crate::ui::HoverTarget::SidebarMcpHeader);
+    term.draw(|f| app.render(f)).unwrap();
+    let hover_en = buffer_to_text(term.backend().buffer(), 140, 42);
+    assert!(hover_en.contains("Hide"), "expected English Hide hover hint:\n{hover_en}");
+
+    // 3. 点击 MCP 标题仅折叠 MCP，不影响 Skills 展开
+    click(&mut app, mcp_hdr.x + 1, mcp_hdr.y);
+    assert!(app.sidebar_mcp_collapsed);
+    assert!(!app.sidebar_skills_collapsed);
+    term.draw(|f| app.render(f)).unwrap();
+    let mcp_folded = buffer_to_text(term.backend().buffer(), 140, 42);
+    assert!(
+        mcp_folded.contains("▸ MCP") && !mcp_folded.contains("● tavily"),
+        "MCP body should hide when collapsed:\n{mcp_folded}"
+    );
+    assert!(
+        mcp_folded.contains("▾ Skills") && mcp_folded.contains("commit"),
+        "Skills should stay expanded when only MCP is collapsed:\n{mcp_folded}"
+    );
+
+    // 4. 切换中文并悬停已折叠的 MCP 标题，应显示「展开」
+    app.tool_labels = crate::ui::rows::ToolLabelStyle::Zh;
+    let mcp_hdr = app.last_hits.sidebar.mcp_header_area;
+    app.handle_mouse(MouseEvent {
+        kind: MouseEventKind::Moved,
+        column: mcp_hdr.x + 1,
+        row: mcp_hdr.y,
+        modifiers: KeyModifiers::NONE,
+    });
+    term.draw(|f| app.render(f)).unwrap();
+    let hover_zh = buffer_to_text(term.backend().buffer(), 140, 42);
+    assert!(hover_zh.contains("展开"), "expected Chinese 展开 hover hint:\n{hover_zh}");
+
+    // 5. 点击 Skill 项应将 #skill 插入输入框
+    let (commit_y, _) = app
+        .last_hits
+        .sidebar
+        .skill_rows
+        .iter()
+        .find(|(_, name)| name == "commit")
+        .cloned()
+        .expect("commit skill row visible");
+    let skill_col = app.last_hits.sidebar.area.x + 3;
+    click(&mut app, skill_col, commit_y);
+    assert_eq!(app.editor.text(), "#commit ");
+
+    // 6. 点击 Skills 标题折叠 Skills，再点击 MCP 标题重新展开 MCP
+    let skills_hdr = app.last_hits.sidebar.skills_header_area;
+    click(&mut app, skills_hdr.x + 1, skills_hdr.y);
+    assert!(app.sidebar_skills_collapsed);
+    term.draw(|f| app.render(f)).unwrap();
+    let skills_folded = buffer_to_text(term.backend().buffer(), 140, 42);
+    assert!(
+        skills_folded.contains("▸ Skills") && !skills_folded.contains("design-doc"),
+        "Skills body should hide when collapsed:\n{skills_folded}"
+    );
+
+    let mcp_hdr = app.last_hits.sidebar.mcp_header_area;
+    click(&mut app, mcp_hdr.x + 1, mcp_hdr.y);
+    assert!(!app.sidebar_mcp_collapsed);
+    term.draw(|f| app.render(f)).unwrap();
+    let mcp_reopened = buffer_to_text(term.backend().buffer(), 140, 42);
+    assert!(
+        mcp_reopened.contains("▾ MCP") && mcp_reopened.contains("● tavily"),
+        "MCP should reopen on second click:\n{mcp_reopened}"
+    );
+
+    // 7. 旧版 prefs.json 缺少新字段时默认保持展开态
+    let legacy: crate::app::UserPrefs = serde_json::from_str(r#"{"theme":"nord"}"#).unwrap();
+    assert!(!legacy.sidebar_mcp_collapsed);
+    assert!(!legacy.sidebar_skills_collapsed);
+}
+
+#[test]
+fn sidebar_mcp_and_skills_collapse_works_after_scrolling_short_viewport() {
+    use crossterm::event::{KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+
+    theme::init(ThemePreset::MiyuLavender, true);
+    let mut app = App::new(None, "/workspace/demo".into(), None, true, true);
+    let mut term = Terminal::new(TestBackend::new(140, 22)).unwrap();
+    term.draw(|f| app.render(f)).unwrap();
+    assert!(app.last_hits.sidebar.max_scroll > 0, "short viewport should require sidebar scroll");
+
+    // 向下滚动侧边栏直到 MCP 与 Skills 标题均进入可见区
+    let side = app.last_hits.sidebar.area;
+    for _ in 0..8 {
+        app.handle_mouse(MouseEvent {
+            kind: MouseEventKind::ScrollDown,
+            column: side.x + 2,
+            row: side.y + 2,
+            modifiers: KeyModifiers::NONE,
+        });
+    }
+    term.draw(|f| app.render(f)).unwrap();
+    let skills_hdr = app.last_hits.sidebar.skills_header_area;
+    assert_eq!(skills_hdr.height, 1, "Skills header should be visible after scroll");
+
+    app.handle_mouse(MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: skills_hdr.x + 1,
+        row: skills_hdr.y,
+        modifiers: KeyModifiers::NONE,
+    });
+    app.handle_mouse(MouseEvent {
+        kind: MouseEventKind::Up(MouseButton::Left),
+        column: skills_hdr.x + 1,
+        row: skills_hdr.y,
+        modifiers: KeyModifiers::NONE,
+    });
+    assert!(app.sidebar_skills_collapsed, "clicking scrolled Skills header should collapse it");
 }

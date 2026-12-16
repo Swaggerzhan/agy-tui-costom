@@ -31,6 +31,12 @@ impl App {
             return;
         }
         if attached.is_empty()
+            && (trimmed.eq_ignore_ascii_case("exit") || trimmed.eq_ignore_ascii_case("quit"))
+        {
+            self.should_quit = true;
+            return;
+        }
+        if attached.is_empty()
             && let Some(rest) = trimmed.strip_prefix('/')
         {
             let mut parts = rest.splitn(2, char::is_whitespace);
@@ -771,5 +777,41 @@ impl App {
         }
         self.sync_wechat_state();
     }
+}
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::acp::AcpClient;
+
+    #[test]
+    fn bare_exit_and_quit_trigger_should_quit_without_slash() {
+        for input in ["exit", "quit", " EXIT ", "\tQuit\n"] {
+            let mut app = App::new(None, "/tmp".into(), None, false, false);
+            app.submit_text(input.into());
+            assert!(app.should_quit, "expected {input:?} to quit immediately");
+        }
+    }
+
+    #[test]
+    fn non_exact_exit_or_quit_prompts_send_normally() {
+        for input in ["exit code 1", "quit the server", "please exit"] {
+            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+            let mut app = App::new(
+                Some(AcpClient::dummy_for_test(tx)),
+                "/tmp".into(),
+                None,
+                false,
+                false,
+            );
+            app.connecting = false;
+            app.transcript.session_id = Some("sess-1".into());
+            app.submit_text(input.into());
+            assert!(!app.should_quit, "prompt {input:?} should not quit");
+            match rx.try_recv().unwrap() {
+                AcpCommand::Prompt { text, .. } => assert_eq!(text, input),
+                other => panic!("expected Prompt for {input:?}, got {other:?}"),
+            }
+        }
+    }
 }

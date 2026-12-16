@@ -269,6 +269,7 @@ pub fn build_body(
                     entry,
                     done_line.as_deref(),
                     width,
+                    tool_labels,
                     cache,
                     &mut rows,
                     &mut inline_images,
@@ -588,10 +589,39 @@ fn extract_thought_inline_preview(trimmed: &str, busy: bool) -> Option<String> {
     }
 }
 
+/// 按当前界面语言格式化轮次结束行中的首字延迟与中断标记（支持 `/tools en|zh` 实时切换）。
+fn localize_done_line(meta: &str, tool_labels: ToolLabelStyle) -> String {
+    let Some(body) = meta.strip_prefix("▣ ") else {
+        return meta.to_string();
+    };
+    let localized: Vec<String> = body
+        .split(" · ")
+        .map(|seg| {
+            if tool_labels.is_en() {
+                if let Some(rest) = seg.strip_prefix("首字 ") {
+                    format!("First Token {rest}")
+                } else if seg == "已中断" {
+                    "Cancelled".to_string()
+                } else {
+                    seg.to_string()
+                }
+            } else if let Some(rest) = seg.strip_prefix("First Token ") {
+                format!("首字 {rest}")
+            } else if seg == "Cancelled" {
+                "已中断".to_string()
+            } else {
+                seg.to_string()
+            }
+        })
+        .collect();
+    format!("▣ {}", localized.join(" · "))
+}
+
 fn build_assistant(
     entry: &Entry,
     done_line: Option<&str>,
     width: u16,
+    tool_labels: ToolLabelStyle,
     cache: &mut MdCache,
     out: &mut Vec<RenderRow>,
     inline_images: &mut Vec<BodyImageBlock>,
@@ -641,10 +671,11 @@ fn build_assistant(
         if !entry.text.trim().is_empty() {
             out.push(blank_row(entry.id));
         }
+        let localized = localize_done_line(meta, tool_labels);
         out.push(RenderRow {
             entry_id: entry.id,
             spans: vec![Span::styled(
-                linebreak::clip(meta, width),
+                linebreak::clip(&localized, width),
                 theme::faint(),
             )],
             links: Vec::new(),

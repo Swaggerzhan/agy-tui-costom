@@ -363,23 +363,43 @@ impl App {
                     if let Some(item) = menu.items.get(sel) {
                         match menu.kind {
                             CompletionKind::Command => {
-                                let cmd = item
-                                    .command_name
-                                    .as_deref()
-                                    .map(|n| format!("/{n}"))
-                                    .unwrap_or_else(|| item.label.clone());
-                                self.editor.clear();
-                                self.completion_selected = 0;
-                                self.submit_text(cmd);
+                                let typed_query = self
+                                    .editor
+                                    .text()
+                                    .trim()
+                                    .strip_prefix('/')
+                                    .unwrap_or("");
+                                let is_ascii_cmd_query = !typed_query.is_empty()
+                                    && typed_query.bytes().all(|b| {
+                                        b.is_ascii_alphanumeric()
+                                            || matches!(b, b'-' | b'_' | b':')
+                                    });
+                                if item.description_only_match && is_ascii_cmd_query {
+                                    // 输入了合法 ASCII 斜杠命令（如 /plan、/status）但仅靠描述撞上无关命令时，
+                                    // 不劫持回车，交由下方正常提交逻辑按原样发给后端（Tab 仍可采纳该建议）。
+                                    self.completion_selected = 0;
+                                } else {
+                                    let cmd = item
+                                        .command_name
+                                        .as_deref()
+                                        .map(|n| format!("/{n}"))
+                                        .unwrap_or_else(|| item.label.clone());
+                                    self.editor.clear();
+                                    self.completion_selected = 0;
+                                    self.submit_text(cmd);
+                                    return;
+                                }
                             }
                             CompletionKind::Skill | CompletionKind::File => {
                                 self.editor
                                     .replace_before_cursor(menu.replace_start, &item.insert_text);
                                 self.completion_selected = 0;
+                                return;
                             }
                         }
+                    } else {
+                        return;
                     }
-                    return;
                 }
                 _ => {}
             }
@@ -917,5 +937,97 @@ mod tests {
         app.handle_key(KeyEvent::new(KeyCode::Char('n'), KeyModifiers::CONTROL));
         app.handle_key(KeyEvent::new(KeyCode::Char('q'), KeyModifiers::NONE));
         assert!(app.should_quit);
+    }
+
+    #[test]
+    fn compact_command_stays_available_across_resume_stale_and_empty_updates() {
+        use crate::acp::{AcpEvent, SessionUpdate, SlashCommandInfo};
+
+        let mut app = App::new(None, "/tmp".into(), Some("sess-target".into()), false, false);
+        // 1. 即使处于 --resume 冷恢复且尚未收到后端 available_commands_update，/compact 也保底存在
+        app.editor.set_text("/comp");
+        let menu = app.active_completion_menu().expect("compact menu");
+        assert_eq!(menu.items[0].label, "/compact");
+        assert!(!menu.items[0].description_only_match);
+
+        app.open_command_palette();
+        let palette = app.picker.as_ref().expect("command palette");
+        assert!(
+            palette.items.iter().any(|i| i.id == "compact"),
+            "command palette should include fallback /compact"
+        );
+        app.picker = None;
+
+        // 2. 切会话/加载期来自其他会话 ID 的 available_commands_update 不会被当作 stale 扔掉
+        app.handle_acp_event(AcpEvent::Update {
+            session_id: "sess-old".into(),
+            update: SessionUpdate::AvailableCommands(vec![
+                SlashCommandInfo {
+                    name: "compact".into(),
+                    description: "Backend compact desc".into(),
+                },
+                SlashCommandInfo {
+                    name: "review".into(),
+                    description: "Review changes".into(),
+                },
+            ]),
+        });
+        assert_eq!(app.available_commands.len(), 2);
+
+        // 3. 空列表推送不得清空已缓存命令，且 /compact 不会重复出现
+        app.handle_acp_event(AcpEvent::Update {
+            session_id: "sess-target".into(),
+            update: SessionUpdate::AvailableCommands(Vec::new()),
+        });
+        assert_eq!(app.available_commands.len(), 2);
+
+        let menu2 = app.active_completion_menu().expect("compact menu after update");
+        let compact_count = menu2.items.iter().filter(|i| i.label == "/compact").count();
+        assert_eq!(compact_count, 1);
+        assert_eq!(menu2.items[0].description, "Backend compact desc");
+    }
+
+    #[test]
+    fn ascii_slash_command_not_hijacked_by_description_only_match_on_enter() {
+        use crate::acp::{AcpClient, AcpCommand};
+
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut app = App::new(
+            Some(AcpClient::dummy_for_test(tx)),
+            "/tmp".into(),
+            None,
+            false,
+            false,
+        );
+        app.connecting = false;
+        app.transcript.session_id = Some("sess-1".into());
+
+        // 1. `/plan` 未在远端命令表中时，仅靠描述命中 `/mode (default/accept-edits/plan)`；
+        //    按 Enter 应原样发送 `/plan`，不得被劫持打开 `/mode` 选择器
+        app.editor.set_text("/plan");
+        let menu = app.active_completion_menu().expect("description match menu");
+        assert_eq!(menu.items[0].label, "/mode");
+        assert!(menu.items[0].description_only_match);
+
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(app.picker.is_none(), "must not hijack /plan into /mode picker");
+        match rx.try_recv().unwrap() {
+            AcpCommand::Prompt { text, .. } => assert_eq!(text, "/plan"),
+            other => panic!("expected /plan prompt, got {other:?}"),
+        }
+
+        // 2. 按 Tab 仍可显式采纳描述命中项
+        app.editor.set_text("/plan");
+        app.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
+        assert_eq!(app.editor.text(), "/mode ");
+
+        // 3. 中文描述搜索（非 ASCII）按 Enter 仍正常触发对应本地命令
+        app.tool_labels = crate::ui::rows::ToolLabelStyle::Zh;
+        app.editor.set_text("/主题");
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(
+            app.picker.as_ref().is_some_and(|p| p.kind == PickerKind::Theme),
+            "non-ASCII description search should still execute matched local command"
+        );
     }
 }

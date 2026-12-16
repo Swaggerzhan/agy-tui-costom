@@ -110,6 +110,7 @@ fn inject_worker(
         in_flight_prompts: Vec::new(),
         async_turn_last_event: None,
         async_turn_saw_usage: false,
+        pending_compact_summary: None,
         connecting: true,
         pending_resume: None,
         scroll: 0,

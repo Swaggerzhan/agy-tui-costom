@@ -1165,7 +1165,8 @@ impl App {
                 items.push(PickerItem::simple(name, format!("/{name}"), desc, false));
             }
         }
-        for cmd in &self.available_commands {
+        let remote_cmds = self.effective_remote_commands();
+        for cmd in remote_cmds.iter() {
             let name = cmd.name.trim().trim_start_matches('/');
             if name.is_empty() || !seen.insert(name.to_ascii_lowercase()) {
                 continue;

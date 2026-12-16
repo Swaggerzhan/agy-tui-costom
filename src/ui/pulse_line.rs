@@ -266,7 +266,11 @@ fn render_background_badge_line(
     };
     let elapsed = activity::format_elapsed(first.elapsed());
     let suffix = if count > 1 {
-        format!(" 等 · {elapsed}")
+        if tool_labels.is_en() {
+            format!(" +{} · {elapsed}", count - 1)
+        } else {
+            format!(" 等 · {elapsed}")
+        }
     } else {
         format!(" · {elapsed}")
     };
