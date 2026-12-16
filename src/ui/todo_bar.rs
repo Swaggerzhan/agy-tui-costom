@@ -95,17 +95,23 @@ fn compute_expanded_window(items: &[PlanItem], body_cap: usize) -> ExpandedWindo
 /// - `items`: 当前会话最新任务清单
 /// - `expanded`: 是否处于展开态（false 时固定保留单行摘要）
 /// - `main_height`: 主对话栏总高度
+/// - `avail_rows`: 扣除正文保底空间与当前输入框高度后可供任务条使用的最大行数
 ///
 /// 返回:
 /// - 需占用的高度行数（`0` 表示不渲染）
-pub(super) fn measure_height(items: &[PlanItem], expanded: bool, main_height: u16) -> u16 {
-    if items.is_empty() || main_height < 14 {
+pub(super) fn measure_height(
+    items: &[PlanItem],
+    expanded: bool,
+    main_height: u16,
+    avail_rows: u16,
+) -> u16 {
+    if items.is_empty() || main_height < 14 || avail_rows == 0 {
         return 0;
     }
-    if !expanded {
+    if !expanded || avail_rows < 2 {
         return 1;
     }
-    let max_h = usize::from(main_height.saturating_sub(10)).clamp(2, MAX_EXPANDED_ITEMS + 3);
+    let max_h = usize::from(avail_rows).clamp(2, MAX_EXPANDED_ITEMS + 3);
     let win = compute_expanded_window(items, max_h.saturating_sub(1));
     (1 + win.rows()).min(max_h) as u16
 }

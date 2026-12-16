@@ -94,6 +94,10 @@ pub struct Transcript {
     pub default_plan_expanded: bool,
     pub context_used: u64,
     pub context_window: u64,
+    /// 当前 `context_used` 是否为 `/compact` 后推算的估算值（下一轮收到真实 `usage_update` 后自动清除）。
+    pub context_estimated: bool,
+    /// 首个轻回合观测到的系统提示与工具定义基线 Token 数（辅助 `/compact` 后即时推算上下文）。
+    pub base_context_tokens: Option<u64>,
     pub total_input: u64,
     pub total_output: u64,
     pub total_cached_read: u64,
@@ -119,6 +123,8 @@ impl Transcript {
             default_plan_expanded: false,
             context_used: 0,
             context_window: 0,
+            context_estimated: false,
+            base_context_tokens: None,
             total_input: 0,
             total_output: 0,
             total_cached_read: 0,
@@ -140,6 +146,8 @@ impl Transcript {
         self.latest_plan_entry_id = None;
         self.title = None;
         self.context_used = 0;
+        self.context_estimated = false;
+        self.base_context_tokens = None;
         self.total_input = 0;
         self.total_output = 0;
         self.total_cached_read = 0;
@@ -150,6 +158,112 @@ impl Transcript {
         self.full_file_reads.clear();
         self.expanded_read_groups.clear();
         self.question_records.clear();
+    }
+
+    /// 记录服务端推送的真实上下文用量，并在首个轻对话回合校准系统基线 Token 数。
+    ///
+    /// 参数:
+    /// - `used`: 服务端上报的当前上下文 Token 用量
+    /// - `size`: 服务端上报的上下文窗口上限（为 0 时保持原值）
+    pub fn record_usage_update(&mut self, used: u64, size: u64) {
+        self.context_used = used;
+        self.context_estimated = false;
+        if size > 0 {
+            self.context_window = size;
+        }
+        if self.base_context_tokens.is_none() && used > 0 {
+            let user_msgs = self
+                .entries
+                .iter()
+                .filter(|e| matches!(e.kind, EntryKind::User { .. }))
+                .count();
+            let tool_entries = self
+                .entries
+                .iter()
+                .filter(|e| matches!(e.kind, EntryKind::Tool { .. }))
+                .count();
+            if user_msgs <= 1 && tool_entries == 0 {
+                let user_est = self
+                    .entries
+                    .iter()
+                    .filter(|e| matches!(e.kind, EntryKind::User { .. }))
+                    .map(|e| (e.text.len() as u64) / 3)
+                    .sum::<u64>();
+                let approx_base = used.saturating_sub(user_est);
+                if (1_000..=40_000).contains(&approx_base) {
+                    self.base_context_tokens = Some(approx_base);
+                }
+            }
+        }
+    }
+
+    /// `/compact` 正常结束后立即刷新上下文用量：
+    /// - 若后端已在压缩结束前主动推送了低于压缩前且不同于摘要回合总耗的真实 `usage_update`，直接保留该精确值；
+    /// - 否则基于系统基线与摘要输出 Token 数即时推算压缩后上下文，标记 `context_estimated = true`，
+    ///   待下一轮真实 `usage_update` 到达时自动校准为精确值。
+    ///
+    /// 参数:
+    /// - `pre_compact_used`: 发送 `/compact` 前的上下文用量（若为 0 则回退取本轮输入 Token 总和）
+    /// - `usage`: `/compact` 回合返回的 `TurnUsage`
+    ///
+    /// 返回:
+    /// - `Some((before, after))` 供状态提示展示压缩前后变化；无有效数据时返回 `None`
+    pub fn apply_post_compact_context(
+        &mut self,
+        pre_compact_used: u64,
+        usage: Option<&TurnUsage>,
+    ) -> Option<(u64, u64)> {
+        const DEFAULT_COMPACT_BASE_TOKENS: u64 = 12_000;
+
+        let turn_total = usage.map_or(0, |u| u.total_tokens);
+        let turn_input_total = usage.map_or(0, |u| {
+            u.input_tokens.saturating_add(u.cached_read_tokens)
+        });
+        let before = if pre_compact_used > 0 {
+            pre_compact_used
+        } else if turn_input_total > 0 {
+            turn_input_total
+        } else {
+            self.context_used
+        };
+
+        let backend_already_updated = self.context_used > 0
+            && before > 0
+            && self.context_used < before
+            && (turn_total == 0 || self.context_used != turn_total);
+        if backend_already_updated {
+            self.context_estimated = false;
+            return Some((before, self.context_used));
+        }
+
+        let summary_tokens = usage.map_or(0, |u| {
+            if u.output_tokens > u.thought_tokens {
+                u.output_tokens - u.thought_tokens
+            } else {
+                u.output_tokens
+            }
+        });
+        let default_base = if self.context_window > 0 {
+            DEFAULT_COMPACT_BASE_TOKENS
+                .min(self.context_window / 10)
+                .max(1)
+        } else {
+            DEFAULT_COMPACT_BASE_TOKENS
+        };
+        let base = self.base_context_tokens.unwrap_or(default_base);
+        let mut estimated = base.saturating_add(summary_tokens);
+        if before > 0 {
+            estimated = estimated.min(before);
+        }
+        if self.context_window > 0 {
+            estimated = estimated.min(self.context_window);
+        }
+        if estimated == 0 {
+            return None;
+        }
+        self.context_used = estimated;
+        self.context_estimated = true;
+        Some((before, estimated))
     }
 
     /// 标记新回合开始，重置首字延迟与流式输出块计数。
@@ -402,7 +516,8 @@ impl Transcript {
             }
         }
         if self.context_used > 0 {
-            let mut ctx = format_short(self.context_used);
+            let prefix = if self.context_estimated { "~" } else { "" };
+            let mut ctx = format!("{prefix}{}", format_short(self.context_used));
             if let Some(u) = usage {
                 let denom = u.input_tokens + u.cached_read_tokens;
                 if denom > 0 && u.cached_read_tokens > 0 {

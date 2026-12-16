@@ -248,10 +248,20 @@ fn chat_input_box_grows_dynamically_and_caps_at_max_rows() {
     let backend = TestBackend::new(120, 40);
     let mut terminal = Terminal::new(backend).unwrap();
 
-    // 1 行时框高 = 3 (1 + 2 边框)
+    // 空输入与 1 行输入默认均保持 2 行内高，框高 = 4 (2 + 2 边框)，且框内无占位提示文案
+    app.editor.set_text("");
+    terminal.draw(|f| app.render(f)).unwrap();
+    assert_eq!(app.last_hits.input_area.height, crate::ui::CHAT_INPUT_MIN_ROWS + 2);
+    assert_eq!(app.last_hits.input_text_area.height, crate::ui::CHAT_INPUT_MIN_ROWS);
+    let empty_rendered = buffer_to_text(terminal.backend().buffer(), 120, 40);
+    assert!(
+        !empty_rendered.contains("Shift+Enter") && !empty_rendered.contains("# skills"),
+        "empty input box should not show placeholder text:\n{empty_rendered}"
+    );
+
     app.editor.set_text("hello");
     terminal.draw(|f| app.render(f)).unwrap();
-    assert_eq!(app.last_hits.input_area.height, 3);
+    assert_eq!(app.last_hits.input_area.height, crate::ui::CHAT_INPUT_MIN_ROWS + 2);
 
     // 4 行时自动增高到 6 (4 + 2 边框)
     app.editor.set_text("line1\nline2\nline3\nline4");
@@ -270,6 +280,22 @@ fn chat_input_box_grows_dynamically_and_caps_at_max_rows() {
     assert!(
         rendered.contains("Line 12/12"),
         "missing English overflow line counter:\n{rendered}"
+    );
+}
+
+#[test]
+fn home_input_box_defaults_to_two_lines_without_placeholder() {
+    theme::init(ThemePreset::MiyuLavender, true);
+    let mut app = App::new(None, "/workspace/demo".into(), None, false, true);
+    app.connecting = false;
+    let mut term = Terminal::new(TestBackend::new(120, 36)).unwrap();
+    term.draw(|f| app.render(f)).unwrap();
+    assert_eq!(app.last_hits.input_area.height, crate::ui::HOME_INPUT_MIN_ROWS + 2);
+    assert_eq!(app.last_hits.input_text_area.height, crate::ui::HOME_INPUT_MIN_ROWS);
+    let rendered = buffer_to_text(term.backend().buffer(), 120, 36);
+    assert!(
+        !rendered.contains("drag & drop") && !rendered.contains("拖拽图片直传"),
+        "home input box should not render placeholder text:\n{rendered}"
     );
 }
 
@@ -916,24 +942,20 @@ fn ui_chrome_defaults_to_english_and_switches_live_via_tools_command() {
     theme::init(ThemePreset::MiyuLavender, true);
     let mut app = App::new(None, "/workspace/demo".into(), None, true, true);
     assert_eq!(app.tool_labels, crate::ui::rows::ToolLabelStyle::Semantic);
+    app.busy = true;
+    app.queued_mode = crate::app::QueuedMode::SendImmediately;
 
     let mut term = Terminal::new(TestBackend::new(140, 36)).unwrap();
     term.draw(|f| app.render(f)).unwrap();
     let en = buffer_to_text(term.backend().buffer(), 140, 36);
-    assert!(
-        en.contains("/ commands · # skills · @ files · Shift+Enter newline · Ctrl+O expand"),
-        "chat input placeholder should default to English:\n{en}"
-    );
+    assert!(en.contains("▸ Steer"), "input border should default to English:\n{en}");
     assert!(en.contains("Sessions"), "sidebar sessions header should default to English:\n{en}");
 
     // Switch live to Chinese via `/tools zh`
     app.submit_text("/tools zh".into());
     term.draw(|f| app.render(f)).unwrap();
     let zh = buffer_to_text(term.backend().buffer(), 140, 36);
-    assert!(
-        zh.contains("/ 命令 · # Skill · @ 文件 · Shift+Enter 换行 · Ctrl+O 展开细节"),
-        "chat input placeholder should switch to Chinese after /tools zh:\n{zh}"
-    );
+    assert!(zh.contains("▸ 即时插话"), "input border should switch to Chinese after /tools zh:\n{zh}");
     assert!(zh.contains("最近会话"), "sidebar sessions header should switch to Chinese:\n{zh}");
 
     // Switch back to English via `/tools en`
@@ -941,7 +963,7 @@ fn ui_chrome_defaults_to_english_and_switches_live_via_tools_command() {
     term.draw(|f| app.render(f)).unwrap();
     let back_en = buffer_to_text(term.backend().buffer(), 140, 36);
     assert!(
-        back_en.contains("/ commands · # skills · @ files"),
-        "chat input placeholder should switch back to English after /tools en:\n{back_en}"
+        back_en.contains("▸ Steer") && back_en.contains("Sessions"),
+        "UI chrome should switch back to English after /tools en:\n{back_en}"
     );
 }

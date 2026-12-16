@@ -272,8 +272,13 @@ fn build_usage_spans(
             .max(1.0) as usize;
         let filled = filled.min(CTX_BAR_W);
         let empty = CTX_BAR_W.saturating_sub(filled);
+        let prefix = if view.transcript.context_estimated {
+            "~"
+        } else {
+            ""
+        };
         let ratio = format!(
-            "{}/{}",
+            "{prefix}{}/{}",
             format_compact_tokens(view.transcript.context_used),
             format_compact_tokens(view.transcript.context_window),
         );
@@ -453,6 +458,23 @@ mod tests {
         assert!(
             en_row.contains("▰▰▱▱▱▱ 414k/1M(41.4%,Σ95%)"),
             "expected unified en compact usage with context bar: {en_row:?}"
+        );
+
+        // 5. `/compact` 估算态在底栏显示 `~` 前缀，便于区分估算值与服务端实测值
+        app.transcript.context_used = 16_000;
+        app.transcript.context_estimated = true;
+        term.draw(|f| app.render(f)).unwrap();
+        let est_buf = term.backend().buffer();
+        let mut est_row = String::new();
+        let mut sx = 0u16;
+        while sx < 120 {
+            let sym = est_buf[(sx, footer_y)].symbol();
+            est_row.push_str(sym);
+            sx += u16::try_from(sym.width()).unwrap_or(1).max(1);
+        }
+        assert!(
+            est_row.contains("▰▱▱▱▱▱ ~16k/1M(1.6%,Σ95%)"),
+            "expected estimated post-compact context bar with ~ prefix: {est_row:?}"
         );
 
         let _ = std::fs::remove_dir_all(&dir);

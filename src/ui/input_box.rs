@@ -94,7 +94,6 @@ pub(super) fn draw_input_box(
     area: Rect,
     editor: &InputEditor,
     show_cursor: bool,
-    is_home: bool,
     status: InputBoxStatus<'_>,
 ) -> InputBoxLayout {
     let text_w = input_text_width(area.width);
@@ -301,45 +300,6 @@ pub(super) fn draw_input_box(
     );
 
     if editor.is_empty() {
-        let placeholder = if is_home {
-            lang.pick(
-                "/ 命令 · # Skill · @ 文件 · Ctrl+V 贴图 · 拖拽图片直传",
-                "/ commands · # skills · @ files · Ctrl+V paste image · drag & drop",
-            )
-        } else if status.queued_count > 1 {
-            lang.pick(
-                "继续输入加入队尾 · /queue 管理待发队列",
-                "Type to queue next · /queue to manage",
-            )
-        } else if status.queued_count == 1 {
-            lang.pick(
-                "队列中有 1 条待发 · ↑ 撤回编辑 · Ctrl+S 立即插话",
-                "1 pending · ↑ recall · Ctrl+S steer now",
-            )
-        } else if status.busy {
-            match status.queued_mode {
-                QueuedMode::SendImmediately => lang.pick(
-                    "即时插话：Enter 直接并发发送 · /queue queue 切回排队",
-                    "Steer mode: Enter sends immediately · /queue queue to switch back",
-                ),
-                QueuedMode::Queue => lang.pick(
-                    "生成中：Enter 加入待发队列 · Ctrl+S 立即插话",
-                    "Running: Enter queues message · Ctrl+S sends now",
-                ),
-            }
-        } else {
-            lang.pick(
-                "/ 命令 · # Skill · @ 文件 · Shift+Enter 换行 · Ctrl+O 展开细节",
-                "/ commands · # skills · @ files · Shift+Enter newline · Ctrl+O expand",
-            )
-        };
-        frame.render_widget(
-            Paragraph::new(Line::styled(
-                linebreak::clip(placeholder, text_area.width),
-                theme::faint(),
-            )),
-            text_area,
-        );
         let cursor_pos = if show_cursor {
             frame.set_cursor_position((text_area.x, text_area.y));
             Some((text_area.x, text_area.y))

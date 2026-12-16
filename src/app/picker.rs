@@ -890,20 +890,25 @@ impl App {
             .unwrap_or(if is_en { "Disconnected" } else { "未连接" })
             .to_string();
 
+        let used_prefix = if self.transcript.context_estimated {
+            "~"
+        } else {
+            ""
+        };
         let items = vec![
             PickerItem::simple(
                 "compact",
                 self.tr("压缩上下文 (/compact)", "Compact Context (/compact)"),
                 if is_en {
                     format!(
-                        "{}/{} ({:.1}%) · Press Enter to compact context",
+                        "{used_prefix}{}/{} ({:.1}%) · Press Enter to compact context",
                         format_short(used),
                         format_short(win),
                         pct
                     )
                 } else {
                     format!(
-                        "当前 {}/{} ({:.1}%) · 回车立即压缩释放上下文",
+                        "当前 {used_prefix}{}/{} ({:.1}%) · 回车立即压缩释放上下文",
                         format_short(used),
                         format_short(win),
                         pct

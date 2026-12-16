@@ -245,6 +245,27 @@ pub fn agy_transcript_path(brain_root: &Path, session_id: &str) -> Option<PathBu
     )
 }
 
+/// 在指定 `brain_root` 下拼接会话对应的全量日志 `transcript_full.jsonl` 只读路径。
+///
+/// 参数:
+/// - `brain_root`: 会话脑根目录
+/// - `session_id`: 会话或子代理的 `conversationId`
+///
+/// 返回:
+/// - 校验通过时返回 `<brain_root>/<session_id>/.system_generated/logs/transcript_full.jsonl`
+pub fn agy_transcript_full_path(brain_root: &Path, session_id: &str) -> Option<PathBuf> {
+    if !is_safe_session_id(session_id) {
+        return None;
+    }
+    Some(
+        brain_root
+            .join(session_id.trim())
+            .join(".system_generated")
+            .join("logs")
+            .join("transcript_full.jsonl"),
+    )
+}
+
 /// 返回默认 `agy` 脑目录下指定子代理的 `transcript.jsonl` 路径。
 ///
 /// 参数:
@@ -489,6 +510,12 @@ mod tests {
             valid,
             Some(PathBuf::from(
                 "/tmp/brain/28348559-16f4-4b8e-847a-13f32e7bac97/.system_generated/logs/transcript.jsonl"
+            ))
+        );
+        assert_eq!(
+            agy_transcript_full_path(&root, "28348559-16f4-4b8e-847a-13f32e7bac97"),
+            Some(PathBuf::from(
+                "/tmp/brain/28348559-16f4-4b8e-847a-13f32e7bac97/.system_generated/logs/transcript_full.jsonl"
             ))
         );
         assert!(agy_transcript_path(&root, "../etc").is_none());

@@ -95,7 +95,12 @@ impl App {
                 if is_fg {
                     self.handle_prompt_finished(prompt_id, stop_reason.clone(), usage);
                 } else if let Some(slot) = self.parallel_sessions.get_mut(&slot_key) {
-                    let _ = slot.finish_prompt(prompt_id, &stop_reason, usage.as_ref());
+                    let _ = slot.finish_prompt(
+                        prompt_id,
+                        &stop_reason,
+                        usage.as_ref(),
+                        self.tool_labels,
+                    );
                 }
                 self.on_worker_turn_finished(&slot_key, &stop_reason, None);
                 self.dispatch_background_queued_prompts();

@@ -16,8 +16,8 @@ use crate::transcript::short_id;
 use super::format::{format_compact_time_styled, same_directory, shorten_path_left};
 use super::input_box::{InputBoxLayout, InputBoxStatus, draw_input_box, image_strip_height};
 use super::{
-    FrameHits, HOME_INPUT_MAX_ROWS, HoverTarget, OverlayHits, ViewState, activity, elicitation,
-    input_text_width, overlay,
+    FrameHits, HOME_INPUT_MAX_ROWS, HOME_INPUT_MIN_ROWS, HoverTarget, OverlayHits, ViewState,
+    activity, elicitation, input_text_width, overlay,
 };
 
 /// 启动首页可点击快捷操作标识。
@@ -64,7 +64,8 @@ pub(super) fn draw(frame: &mut Frame, full: Rect, view: &ViewState<'_>) -> Frame
     let max_total_inner = full.height.saturating_sub(11).clamp(1, HOME_INPUT_MAX_ROWS + 4);
     let strip_h = image_strip_height(view.pending_images, box_w, max_total_inner);
     let max_text_rows = max_total_inner.saturating_sub(strip_h).clamp(1, HOME_INPUT_MAX_ROWS);
-    let text_rows = (view.editor.visual_lines(text_w).len() as u16).clamp(1, max_text_rows);
+    let min_text_rows = HOME_INPUT_MIN_ROWS.min(max_text_rows);
+    let text_rows = (view.editor.visual_lines(text_w).len() as u16).clamp(min_text_rows, max_text_rows);
     let inner_rows = strip_h.saturating_add(text_rows);
     let box_h = inner_rows + 2;
 
@@ -144,7 +145,6 @@ pub(super) fn draw(frame: &mut Frame, full: Rect, view: &ViewState<'_>) -> Frame
             box_area,
             view.editor,
             mask.allow_cursor,
-            true,
             InputBoxStatus {
                 pending_images: view.pending_images,
                 allow_native_graphics: mask.allow_composer_native,

@@ -440,10 +440,7 @@ impl SessionSlot {
                 }
             }
             SessionUpdate::Usage { used, size } => {
-                self.transcript.context_used = used;
-                if size > 0 {
-                    self.transcript.context_window = size;
-                }
+                self.transcript.record_usage_update(used, size);
                 if self.async_turn_last_event.is_some() {
                     self.async_turn_saw_usage = true;
                 }
@@ -457,9 +454,34 @@ impl SessionSlot {
         prompt_id: u64,
         stop_reason: &str,
         usage: Option<&TurnUsage>,
+        tool_labels: crate::ui::rows::ToolLabelStyle,
     ) -> Option<QueuedMessage> {
-        if let Some(pos) = self.in_flight_prompts.iter().position(|p| p.id == prompt_id) {
-            self.in_flight_prompts.remove(pos);
+        let finished_prompt = self
+            .in_flight_prompts
+            .iter()
+            .position(|p| p.id == prompt_id)
+            .map(|pos| self.in_flight_prompts.remove(pos));
+        if let Some(prompt) = finished_prompt
+            && prompt.is_compact
+        {
+            if stop_reason == "cancelled" {
+                if prompt.pre_compact_context > 0 {
+                    self.transcript.context_used = prompt.pre_compact_context;
+                    self.transcript.context_estimated = false;
+                }
+            } else {
+                let range = self
+                    .transcript
+                    .apply_post_compact_context(prompt.pre_compact_context, usage);
+                super::queue::attach_compact_result_to_transcript(
+                    &mut self.transcript,
+                    self.subagents.local_root(),
+                    Some(self.session_id.as_str()),
+                    prompt.pre_compact_log_offset,
+                    range,
+                    tool_labels,
+                );
+            }
         }
         self.busy = !self.in_flight_prompts.is_empty();
         self.last_activity_at = Instant::now();
@@ -490,22 +512,26 @@ impl SessionSlot {
             .map(|pos| self.in_flight_prompts.remove(pos));
         self.busy = !self.in_flight_prompts.is_empty();
         self.last_activity_at = Instant::now();
-        if let Some(mut entry) = removed
-            && (entry.was_concurrent || self.busy)
-        {
-            let popped = entry.user_entry_id.is_some_and(|uid| {
-                if self.transcript.entries.last().is_some_and(|e| e.id == uid) {
-                    self.transcript.entries.pop();
-                    true
-                } else {
-                    false
+        if let Some(mut entry) = removed {
+            if entry.was_concurrent || self.busy {
+                let popped = entry.user_entry_id.is_some_and(|uid| {
+                    if self.transcript.entries.last().is_some_and(|e| e.id == uid) {
+                        self.transcript.entries.pop();
+                        true
+                    } else {
+                        false
+                    }
+                });
+                if !popped && entry.user_entry_id.is_some() {
+                    entry.message.already_displayed = true;
                 }
-            });
-            if !popped && entry.user_entry_id.is_some() {
-                entry.message.already_displayed = true;
+                self.queued_messages.push_front(entry.message);
+                return;
             }
-            self.queued_messages.push_front(entry.message);
-            return;
+            if entry.is_compact && entry.pre_compact_context > 0 {
+                self.transcript.context_used = entry.pre_compact_context;
+                self.transcript.context_estimated = false;
+            }
         }
         self.async_turn_last_event = None;
         self.async_turn_saw_usage = false;

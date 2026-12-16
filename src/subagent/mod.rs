@@ -258,6 +258,11 @@ impl Tracker {
         self.root = root.canonicalize().ok();
     }
 
+    /// 返回已启用的本地 `agy` 会话脑根目录（只读，未启用时返回 `None`）。
+    pub fn local_root(&self) -> Option<&std::path::Path> {
+        self.root.as_deref()
+    }
+
     /// 会话切换或断连时清除展示记录与所有日志偏移，但保留后端设置。
     pub fn clear(&mut self) {
         *self = Self {

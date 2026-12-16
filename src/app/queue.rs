@@ -91,6 +91,154 @@ impl QueuedMessage {
     }
 }
 
+/// 判断一条待发提示词是否为 `/compact` 上下文压缩命令（支持 `/compact` 及 `/compact <说明>`）。
+pub(crate) fn is_compact_prompt(text: &str) -> bool {
+    let Some(rest) = text.trim().strip_prefix('/') else {
+        return false;
+    };
+    rest.split_whitespace()
+        .next()
+        .is_some_and(|cmd| cmd.eq_ignore_ascii_case("compact"))
+}
+
+/// 查询本地 `agy` 会话日志当前字节偏移（仅在发送 `/compact` 前只读 `stat` 打点）。
+pub(crate) fn compact_log_offset_for_session(
+    brain_root: Option<&std::path::Path>,
+    session_id: &str,
+) -> u64 {
+    let Some(root) = brain_root else {
+        return 0;
+    };
+    let path = crate::paths::agy_transcript_full_path(root, session_id)
+        .filter(|p| p.exists())
+        .or_else(|| crate::paths::agy_transcript_path(root, session_id));
+    path.and_then(|p| std::fs::metadata(p).ok())
+        .map_or(0, |m| m.len())
+}
+
+/// 从 `agy` `CHECKPOINT` 原始正文提取结构化压缩摘要 Markdown（优先截取 `<summary>...</summary>` 正文）。
+pub(crate) fn extract_compact_summary_markdown(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if let Some(start) = trimmed.find("<summary>") {
+        let after_open = &trimmed[start + "<summary>".len()..];
+        let body = match after_open.find("</summary>") {
+            Some(end) => &after_open[..end],
+            None => after_open,
+        };
+        let cleaned = body.trim();
+        if !cleaned.is_empty() {
+            return cleaned.to_string();
+        }
+    }
+    trimmed.to_string()
+}
+
+/// 从本地 `agy` 只读会话日志中读取 `/compact` 本轮新追加的 `CHECKPOINT` 压缩摘要。
+pub(crate) fn read_compact_summary_after(
+    brain_root: Option<&std::path::Path>,
+    session_id: &str,
+    pre_offset: u64,
+) -> Option<String> {
+    use std::io::{BufRead, BufReader, Seek, SeekFrom};
+
+    let root = brain_root?;
+    let candidates = [
+        crate::paths::agy_transcript_full_path(root, session_id),
+        crate::paths::agy_transcript_path(root, session_id),
+    ];
+    for path in candidates.into_iter().flatten() {
+        let Ok(mut file) = std::fs::File::open(&path) else {
+            continue;
+        };
+        let len = file.metadata().map_or(0, |m| m.len());
+        let start = if pre_offset <= len { pre_offset } else { 0 };
+        if file.seek(SeekFrom::Start(start)).is_err() {
+            continue;
+        }
+        let mut reader = BufReader::new(file);
+        let mut line = String::new();
+        let mut latest: Option<String> = None;
+        while let Ok(n) = reader.read_line(&mut line) {
+            if n == 0 {
+                break;
+            }
+            if line.contains("\"CHECKPOINT\"")
+                && let Ok(val) = serde_json::from_str::<serde_json::Value>(&line)
+                && val.get("type").and_then(serde_json::Value::as_str) == Some("CHECKPOINT")
+                && let Some(content) = val.get("content").and_then(serde_json::Value::as_str)
+            {
+                let extracted = extract_compact_summary_markdown(content);
+                if !extracted.is_empty() {
+                    latest = Some(extracted);
+                }
+            }
+            line.clear();
+        }
+        if latest.is_some() {
+            return latest;
+        }
+    }
+    None
+}
+
+/// 当 `/compact` 结束且后端未流式返回文本时，将压缩结果与 `CHECKPOINT` 摘要渲染到对话时间线。
+pub(crate) fn attach_compact_result_to_transcript(
+    transcript: &mut crate::transcript::Transcript,
+    brain_root: Option<&std::path::Path>,
+    session_id: Option<&str>,
+    pre_log_offset: u64,
+    range: Option<(u64, u64)>,
+    lang: crate::ui::rows::ToolLabelStyle,
+) {
+    let has_reply = transcript
+        .entries
+        .iter()
+        .rev()
+        .take_while(|e| !matches!(e.kind, crate::transcript::EntryKind::User { .. }))
+        .any(|e| {
+            matches!(e.kind, crate::transcript::EntryKind::Assistant { .. })
+                && !e.text.trim().is_empty()
+        });
+    if has_reply {
+        return;
+    }
+
+    let summary = session_id
+        .and_then(|sid| read_compact_summary_after(brain_root, sid, pre_log_offset));
+    let prefix = if transcript.context_estimated { "~" } else { "" };
+    let header = match range {
+        Some((before, after)) if before > 0 => {
+            let b = crate::transcript::format_short(before);
+            let a = crate::transcript::format_short(after);
+            if lang.is_en() {
+                format!("**Context compacted** (`{b} → {prefix}{a}`)")
+            } else {
+                format!("**上下文已压缩**（`{b} → {prefix}{a}`）")
+            }
+        }
+        Some((_, after)) => {
+            let a = crate::transcript::format_short(after);
+            if lang.is_en() {
+                format!("**Context compacted** (`{prefix}{a}`)")
+            } else {
+                format!("**上下文已压缩**（`{prefix}{a}`）")
+            }
+        }
+        None => {
+            if lang.is_en() {
+                "**Context compacted**".to_string()
+            } else {
+                "**上下文已压缩**".to_string()
+            }
+        }
+    };
+    let reply = match summary {
+        Some(body) => format!("{header}\n\n{body}"),
+        None => header,
+    };
+    transcript.append_assistant(&reply);
+}
+
 /// 跟踪单个已发往 ACP 后端但尚未返回响应的 Prompt 请求。
 #[derive(Debug, Clone)]
 pub struct InFlightPrompt {
@@ -98,6 +246,9 @@ pub struct InFlightPrompt {
     pub message: QueuedMessage,
     pub user_entry_id: Option<u64>,
     pub was_concurrent: bool,
+    pub is_compact: bool,
+    pub pre_compact_context: u64,
+    pub pre_compact_log_offset: u64,
 }
 
 impl App {
@@ -191,11 +342,21 @@ impl App {
             // 4. 登记在途 Prompt 编号并发送到当前前台会话绑定的 ACP 后端
             let prompt_id = self.next_prompt_id;
             self.next_prompt_id = self.next_prompt_id.wrapping_add(1).max(1);
+            let is_compact = is_compact_prompt(&prompt_text);
+            let pre_compact_context = self.transcript.context_used;
+            let pre_compact_log_offset = if is_compact {
+                compact_log_offset_for_session(self.subagents.local_root(), &sid)
+            } else {
+                0
+            };
             self.in_flight_prompts.push(InFlightPrompt {
                 id: prompt_id,
                 message: msg,
                 user_entry_id,
                 was_concurrent,
+                is_compact,
+                pre_compact_context,
+                pre_compact_log_offset,
             });
             self.busy = true;
             self.sync_wechat_state();
@@ -317,12 +478,45 @@ impl App {
         usage: Option<TurnUsage>,
     ) {
         // 1. 移除已结束的在途 Prompt（兼容单元测试传入 prompt_id=0 的情况）
-        if let Some(pos) = self.in_flight_prompts.iter().position(|p| p.id == prompt_id) {
-            self.in_flight_prompts.remove(pos);
+        let finished_prompt = if let Some(pos) =
+            self.in_flight_prompts.iter().position(|p| p.id == prompt_id)
+        {
+            Some(self.in_flight_prompts.remove(pos))
         } else if prompt_id == 0 && !self.in_flight_prompts.is_empty() {
-            self.in_flight_prompts.remove(0);
-        }
+            Some(self.in_flight_prompts.remove(0))
+        } else {
+            None
+        };
         self.busy = !self.in_flight_prompts.is_empty();
+
+        // 1.1 若刚结束的是 `/compact`：成功时立即刷新上下文进度条并展示压缩摘要，中断时恢复压缩前上下文避免残留摘要回合的虚高数值
+        let compact_toast = if let Some(ref prompt) = finished_prompt
+            && prompt.is_compact
+        {
+            if stop_reason == "cancelled" {
+                if prompt.pre_compact_context > 0 {
+                    self.transcript.context_used = prompt.pre_compact_context;
+                    self.transcript.context_estimated = false;
+                }
+                None
+            } else {
+                let range = self
+                    .transcript
+                    .apply_post_compact_context(prompt.pre_compact_context, usage.as_ref());
+                let sid = self.transcript.session_id.clone();
+                attach_compact_result_to_transcript(
+                    &mut self.transcript,
+                    self.subagents.local_root(),
+                    sid.as_deref(),
+                    prompt.pre_compact_log_offset,
+                    range,
+                    self.tool_labels,
+                );
+                range
+            }
+        } else {
+            None
+        };
 
         // 2. 仍有其他并发插话/主回合在途时，暂不闭合 ▣ 结束行也不自动出队
         if self.busy {
@@ -338,6 +532,28 @@ impl App {
         let label = self.turn_done_model_label();
         self.transcript
             .finish_turn(&label, &stop_reason, usage.as_ref());
+
+        if let Some((before, after)) = compact_toast {
+            let prefix = if self.transcript.context_estimated {
+                "~"
+            } else {
+                ""
+            };
+            let after_s = crate::transcript::format_short(after);
+            let msg = if before > 0 {
+                let before_s = crate::transcript::format_short(before);
+                if self.tool_labels.is_en() {
+                    format!("Compacted context: {before_s} → {prefix}{after_s}")
+                } else {
+                    format!("已压缩上下文：{before_s} → {prefix}{after_s}")
+                }
+            } else if self.tool_labels.is_en() {
+                format!("Compacted context: {prefix}{after_s}")
+            } else {
+                format!("已压缩上下文：{prefix}{after_s}")
+            };
+            self.toast(msg, false);
+        }
 
         if stop_reason == "cancelled" {
             self.sync_wechat_state();
@@ -366,29 +582,34 @@ impl App {
             .map(|pos| self.in_flight_prompts.remove(pos));
         self.busy = !self.in_flight_prompts.is_empty();
 
-        // 1. 若属于运行中的并发插话被后端拒绝，撤回刚写入的末尾用户气泡并放回队列头部
-        if let Some(mut entry) = removed
-            && (entry.was_concurrent || self.busy)
-        {
-            let popped_trailing = entry.user_entry_id.is_some_and(|uid| {
-                if self.transcript.entries.last().is_some_and(|e| e.id == uid) {
-                    self.transcript.entries.pop();
-                    true
-                } else {
-                    false
+        // 1. 若属于运行中的并发插话被后端拒绝，撤回刚写入的末尾用户气泡并放回队列头部；
+        //    独立 `/compact` 失败时恢复压缩前上下文避免残留摘要回合虚高值
+        if let Some(mut entry) = removed {
+            if entry.was_concurrent || self.busy {
+                let popped_trailing = entry.user_entry_id.is_some_and(|uid| {
+                    if self.transcript.entries.last().is_some_and(|e| e.id == uid) {
+                        self.transcript.entries.pop();
+                        true
+                    } else {
+                        false
+                    }
+                });
+                if !popped_trailing && entry.user_entry_id.is_some() {
+                    entry.message.already_displayed = true;
                 }
-            });
-            if !popped_trailing && entry.user_entry_id.is_some() {
-                entry.message.already_displayed = true;
+                self.queued_messages.push_front(entry.message);
+                let msg = if self.tool_labels.is_en() {
+                    format!("Backend rejected steer, moved to queue: {message}")
+                } else {
+                    format!("当前后端拒绝并发插话，已转入待发队列：{message}")
+                };
+                self.toast(msg, true);
+                return;
             }
-            self.queued_messages.push_front(entry.message);
-            let msg = if self.tool_labels.is_en() {
-                format!("Backend rejected steer, moved to queue: {message}")
-            } else {
-                format!("当前后端拒绝并发插话，已转入待发队列：{message}")
-            };
-            self.toast(msg, true);
-            return;
+            if entry.is_compact && entry.pre_compact_context > 0 {
+                self.transcript.context_used = entry.pre_compact_context;
+                self.transcript.context_estimated = false;
+            }
         }
 
         // 2. 独立请求失败时按错误收尾并提示用户
@@ -647,5 +868,262 @@ mod tests {
             AcpCommand::Prompt { text, .. } => assert_eq!(text, "队列第一条"),
             other => panic!("expected flushed head prompt: {other:?}"),
         }
+    }
+
+    #[test]
+    fn compact_prompt_immediately_updates_context_and_calibrates_on_next_usage() {
+        use crate::acp::SessionUpdate;
+
+        assert!(is_compact_prompt("/compact"));
+        assert!(is_compact_prompt("  /COMPACT focus on tests  "));
+        assert!(!is_compact_prompt("/compact-extra"));
+        assert!(!is_compact_prompt("please run /compact"));
+
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut app = App::new(Some(AcpClient::dummy_for_test(tx)), "/tmp".into(), None, false, false);
+        app.connecting = false;
+        app.transcript.session_id = Some("sess-1".into());
+
+        // 1. 首轮轻对话校准系统基线 token 数
+        app.submit_text("hi".into());
+        let p0 = match rx.try_recv().unwrap() {
+            AcpCommand::Prompt { prompt_id, .. } => prompt_id,
+            _ => panic!("expected initial prompt"),
+        };
+        app.handle_acp_event(AcpEvent::Update {
+            session_id: "sess-1".into(),
+            update: SessionUpdate::Usage {
+                used: 11_400,
+                size: 1_048_576,
+            },
+        });
+        assert_eq!(app.transcript.base_context_tokens, Some(11_400));
+        app.handle_acp_event(AcpEvent::PromptFinished {
+            prompt_id: p0,
+            stop_reason: "end_turn".into(),
+            usage: None,
+        });
+
+        // 2. 模拟长对话达到 470.5k，随后触发 `/compact`
+        app.transcript.record_usage_update(470_535, 1_048_576);
+        app.submit_text("/compact".into());
+        let p_compact = match rx.try_recv().unwrap() {
+            AcpCommand::Prompt { prompt_id, text, .. } => {
+                assert_eq!(text, "/compact");
+                prompt_id
+            }
+            _ => panic!("expected /compact prompt"),
+        };
+
+        // 3. `agy acp` 仅上报摘要回合本身的压缩前用量（475,983），随后结束回合
+        app.handle_acp_event(AcpEvent::Update {
+            session_id: "sess-1".into(),
+            update: SessionUpdate::Usage {
+                used: 475_983,
+                size: 1_048_576,
+            },
+        });
+        app.handle_acp_event(AcpEvent::PromptFinished {
+            prompt_id: p_compact,
+            stop_reason: "end_turn".into(),
+            usage: Some(TurnUsage {
+                input_tokens: 2_352,
+                output_tokens: 4_406,
+                cached_read_tokens: 469_225,
+                thought_tokens: 61,
+                total_tokens: 475_983,
+            }),
+        });
+
+        // 立即刷新为基线 11,400 + 摘要净输出 (4,406 - 61) = 15,745，并标记估算态
+        assert_eq!(app.transcript.context_used, 15_745);
+        assert!(app.transcript.context_estimated);
+        let toast_text = app.toast.as_ref().map(|(m, _, _)| m.as_str()).unwrap_or("");
+        assert!(
+            toast_text.contains("Compacted context:") && toast_text.contains("~15.7k"),
+            "expected compact confirmation toast, got: {toast_text:?}"
+        );
+
+        // 4. 下一轮真实 `usage_update` 到达后无缝校准为服务端精确值并清除估算标记
+        app.handle_acp_event(AcpEvent::Update {
+            session_id: "sess-1".into(),
+            update: SessionUpdate::Usage {
+                used: 17_612,
+                size: 1_048_576,
+            },
+        });
+        assert_eq!(app.transcript.context_used, 17_612);
+        assert!(!app.transcript.context_estimated);
+    }
+
+    #[test]
+    fn compact_preserves_native_backend_post_usage_and_restores_on_cancel() {
+        use crate::acp::SessionUpdate;
+
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut app = App::new(Some(AcpClient::dummy_for_test(tx)), "/tmp".into(), None, false, false);
+        app.connecting = false;
+        app.transcript.session_id = Some("sess-1".into());
+        app.transcript.record_usage_update(400_000, 1_000_000);
+
+        // 1. 若未来后端已在 /compact 末尾主动上报压缩后精确 usage_update，直接信任不加 `~`
+        app.submit_text("/compact".into());
+        let p1 = match rx.try_recv().unwrap() {
+            AcpCommand::Prompt { prompt_id, .. } => prompt_id,
+            _ => panic!("expected /compact"),
+        };
+        app.handle_acp_event(AcpEvent::Update {
+            session_id: "sess-1".into(),
+            update: SessionUpdate::Usage {
+                used: 18_500,
+                size: 1_000_000,
+            },
+        });
+        app.handle_acp_event(AcpEvent::PromptFinished {
+            prompt_id: p1,
+            stop_reason: "end_turn".into(),
+            usage: Some(TurnUsage {
+                input_tokens: 2_000,
+                output_tokens: 3_000,
+                cached_read_tokens: 398_000,
+                thought_tokens: 50,
+                total_tokens: 403_000,
+            }),
+        });
+        assert_eq!(app.transcript.context_used, 18_500);
+        assert!(!app.transcript.context_estimated);
+
+        // 2. 若 `/compact` 中途被取消，应恢复压缩前上下文，避免残留摘要回合虚高值
+        app.transcript.record_usage_update(350_000, 1_000_000);
+        app.submit_text("/compact".into());
+        let p2 = match rx.try_recv().unwrap() {
+            AcpCommand::Prompt { prompt_id, .. } => prompt_id,
+            _ => panic!("expected second /compact"),
+        };
+        app.handle_acp_event(AcpEvent::Update {
+            session_id: "sess-1".into(),
+            update: SessionUpdate::Usage {
+                used: 356_000,
+                size: 1_000_000,
+            },
+        });
+        app.handle_acp_event(AcpEvent::PromptFinished {
+            prompt_id: p2,
+            stop_reason: "cancelled".into(),
+            usage: None,
+        });
+        assert_eq!(app.transcript.context_used, 350_000);
+        assert!(!app.transcript.context_estimated);
+    }
+
+    #[test]
+    fn compact_renders_new_checkpoint_summary_in_timeline_without_duplicating_old_or_streamed() {
+        use std::io::Write;
+        use crate::acp::SessionUpdate;
+
+        let dir = std::env::temp_dir().join(format!(
+            "agy-tui-compact-summary-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let sid = "sess-compact-01";
+        let logs_dir = dir.join(sid).join(".system_generated").join("logs");
+        std::fs::create_dir_all(&logs_dir).unwrap();
+        let full_log = logs_dir.join("transcript_full.jsonl");
+
+        // 1. 预先写入一条旧 CHECKPOINT，确保本次 `/compact` 不会重复拉出历史摘要
+        std::fs::write(
+            &full_log,
+            "{\"step_index\":10,\"type\":\"CHECKPOINT\",\"status\":\"DONE\",\"content\":\"<summary>OLD SUMMARY</summary>\"}\n",
+        )
+        .unwrap();
+
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut app = App::new(Some(AcpClient::dummy_for_test(tx)), "/tmp".into(), None, false, false);
+        app.subagents.enable_local(dir.clone());
+        app.connecting = false;
+        app.transcript.session_id = Some(sid.into());
+        app.transcript.record_usage_update(420_000, 1_048_576);
+
+        // 2. 提交 `/compact`（记录提交前文件偏移）
+        app.submit_text("/compact".into());
+        let p1 = match rx.try_recv().unwrap() {
+            AcpCommand::Prompt { prompt_id, .. } => prompt_id,
+            _ => panic!("expected /compact"),
+        };
+
+        // 3. 模拟 agy acp 写入本轮新的 CHECKPOINT 到 transcript_full.jsonl，然后结束回合（无 agent_message_chunk）
+        {
+            let mut f = std::fs::OpenOptions::new().append(true).open(&full_log).unwrap();
+            let raw = serde_json::json!({
+                "step_index": 25,
+                "type": "CHECKPOINT",
+                "status": "DONE",
+                "content": "# Resuming from a compaction\n\n# User Requests\n1. hi\n<summary>\n### 1. Task Overview\n- Refactored input box\n\n### 2. Next Steps\n- Ship musl build\n</summary>\n\n# Conversation Logs\n"
+            });
+            writeln!(f, "{raw}").unwrap();
+        }
+        app.handle_acp_event(AcpEvent::Update {
+            session_id: sid.into(),
+            update: SessionUpdate::Usage {
+                used: 425_000,
+                size: 1_048_576,
+            },
+        });
+        app.handle_acp_event(AcpEvent::PromptFinished {
+            prompt_id: p1,
+            stop_reason: "end_turn".into(),
+            usage: Some(TurnUsage {
+                input_tokens: 3_000,
+                output_tokens: 3_500,
+                cached_read_tokens: 418_500,
+                thought_tokens: 100,
+                total_tokens: 425_000,
+            }),
+        });
+
+        let last = app.transcript.entries.last().expect("compact should append assistant reply");
+        assert!(
+            matches!(&last.kind, crate::transcript::EntryKind::Assistant { done_line: Some(m) } if m.starts_with('▣')),
+            "compact reply should have assistant kind and done_line: {:?}",
+            last.kind
+        );
+        assert!(
+            last.text.contains("Context compacted") && last.text.contains("420.0k → ~15.4k"),
+            "missing compact header:\n{}",
+            last.text
+        );
+        assert!(
+            last.text.contains("### 1. Task Overview") && last.text.contains("Ship musl build"),
+            "missing extracted checkpoint summary:\n{}",
+            last.text
+        );
+        assert!(
+            !last.text.contains("OLD SUMMARY") && !last.text.contains("# Resuming from a compaction"),
+            "must not include old checkpoint or system boilerplate:\n{}",
+            last.text
+        );
+
+        // 4. 若后端本身已经流式返回了文本回复，则不覆盖也不重复追加
+        app.submit_text("/compact".into());
+        let p2 = match rx.try_recv().unwrap() {
+            AcpCommand::Prompt { prompt_id, .. } => prompt_id,
+            _ => panic!("expected second /compact"),
+        };
+        app.handle_acp_event(AcpEvent::Update {
+            session_id: sid.into(),
+            update: SessionUpdate::AgentMessageChunk("Backend native compact summary".into()),
+        });
+        app.handle_acp_event(AcpEvent::PromptFinished {
+            prompt_id: p2,
+            stop_reason: "end_turn".into(),
+            usage: None,
+        });
+        let last2 = app.transcript.entries.last().expect("native reply");
+        assert_eq!(last2.text, "Backend native compact summary");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

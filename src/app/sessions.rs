@@ -377,7 +377,7 @@ impl App {
             let Some(slot) = self.parallel_sessions.get_mut(&sid) else {
                 return false;
             };
-            let next = slot.finish_prompt(prompt_id, stop_reason, usage);
+            let next = slot.finish_prompt(prompt_id, stop_reason, usage, self.tool_labels);
             (slot.display_title(), next)
         };
         if let Some(msg) = next_msg {
@@ -471,11 +471,24 @@ impl App {
             slot.transcript.push_user(display_text, chips);
             slot.transcript.entries.last().map(|e| e.id)
         };
+        let is_compact = super::queue::is_compact_prompt(&prompt_text);
+        let pre_compact_context = slot.transcript.context_used;
+        let pre_compact_log_offset = if is_compact {
+            super::queue::compact_log_offset_for_session(
+                slot.subagents.local_root(),
+                &acp_session_id,
+            )
+        } else {
+            0
+        };
         slot.in_flight_prompts.push(InFlightPrompt {
             id: prompt_id,
             message: msg,
             user_entry_id,
             was_concurrent,
+            is_compact,
+            pre_compact_context,
+            pre_compact_log_offset,
         });
         slot.busy = true;
         slot.has_unread_done = false;

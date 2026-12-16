@@ -405,10 +405,7 @@ impl App {
                 }
             }
             SessionUpdate::Usage { used, size } => {
-                self.transcript.context_used = used;
-                if size > 0 {
-                    self.transcript.context_window = size;
-                }
+                self.transcript.record_usage_update(used, size);
                 if self.async_turn_last_event.is_some() {
                     self.async_turn_saw_usage = true;
                 }

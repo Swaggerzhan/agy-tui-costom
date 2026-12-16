@@ -55,8 +55,12 @@ pub use home::{HomeAction, HomeHits};
 pub use input_box::ComposerImageHit;
 pub use overlay_hits::{OverlayFooterAction, OverlayHits};
 
+/// 对话界面（非开始界面）输入框默认/最小可见行数。
+pub const CHAT_INPUT_MIN_ROWS: u16 = 2;
 /// 对话界面（非开始界面）输入框最大可见行数（内容增加时自动增高，超过后内部滚动）。
 pub const CHAT_INPUT_MAX_ROWS: u16 = 8;
+/// 居中启动首页输入框默认/最小可见行数。
+pub const HOME_INPUT_MIN_ROWS: u16 = 2;
 /// 居中启动首页输入框最大可见行数。
 pub const HOME_INPUT_MAX_ROWS: u16 = 6;
 
@@ -316,7 +320,8 @@ pub fn draw(frame: &mut Frame, view: &ViewState<'_>, cache: &mut MdCache) -> Fra
             .clamp(1, CHAT_INPUT_MAX_ROWS + 4);
         let strip_h = image_strip_height(view.pending_images, content_w, max_total_inner);
         let max_text_rows = max_total_inner.saturating_sub(strip_h).clamp(1, CHAT_INPUT_MAX_ROWS);
-        let text_rows = (vlines.len() as u16).clamp(1, max_text_rows);
+        let min_text_rows = CHAT_INPUT_MIN_ROWS.min(max_text_rows);
+        let text_rows = (vlines.len() as u16).clamp(min_text_rows, max_text_rows);
         let box_h = (strip_h.saturating_add(text_rows) + 2).min(footer_y.saturating_sub(main_area.y).max(1));
         let y = footer_y.saturating_sub(box_h);
         (
@@ -333,6 +338,7 @@ pub fn draw(frame: &mut Frame, view: &ViewState<'_>, cache: &mut MdCache) -> Fra
         &view.transcript.latest_plan,
         view.todo_bar_expanded,
         main_area.height,
+        avail_for_todo,
     );
     // 剩余高度不足以展开完整任务栏时自动降级为 1 行紧凑条，避免整栏凭空消失
     let todo_bar_h = if raw_todo_h == 0 || avail_for_todo == 0 {
@@ -579,7 +585,6 @@ pub fn draw(frame: &mut Frame, view: &ViewState<'_>, cache: &mut MdCache) -> Fra
             box_area,
             view.editor,
             mask.allow_cursor,
-            false,
             InputBoxStatus {
                 pending_images: view.pending_images,
                 allow_native_graphics: mask.allow_composer_native,
